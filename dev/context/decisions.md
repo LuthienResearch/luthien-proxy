@@ -7,6 +7,14 @@ If updating existing content significantly, note it: `## Topic (2025-10-08, upda
 
 ---
 
+## Releases Go Through a Release PR (2026-12-02)
+
+**Decision**: `auto-tag-proxy.yml` no longer pushes the compiled `CHANGELOG.md` commit to `main`. It force-pushes it to `release/proxy` and opens or updates a `chore(release): vX.Y.Z` PR. When that PR is merged, the next run tags the commit that added the `## X.Y.Z |` section.
+
+**Rationale**: since the `main_protect` ruleset (PR + 1 approval + `dev-checks`, no bypass) went live on 2026-09-27, every direct push from the workflow was rejected, so no proxy release was tagged after `v4.0.0`. Giving the CI app a bypass would let anyone holding its key push to `main` unreviewed; a release PR keeps every change to `main` reviewed. Tagging the commit that added the section (not the merge push) tags exactly what the release PR showed.
+
+---
+
 ## Auto-Release on Merge to Main (2026-04-09)
 
 **Decision**: Fully automated patch releases on every merge to main. Replaces the previous manual tag-based workflow (2026-03-18). See `dev-README.md` § Releasing for the full procedure.
