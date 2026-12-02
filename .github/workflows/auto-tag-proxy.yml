@@ -178,7 +178,8 @@ jobs:
           git push --force origin "HEAD:refs/heads/$RELEASE_BRANCH"
           TITLE="chore(release): $TAG"
           BODY="Compiles the changelog for $TAG. Merging this PR tags $TAG, which publishes the GitHub release and the Docker images."
-          PR_NUMBER=$(gh pr list --head "$RELEASE_BRANCH" --base main --state open --json number --jq '.[0].number // empty')
+          PR_NUMBER=$(gh pr list --head "$RELEASE_BRANCH" --base main --state open --json number,isCrossRepository \
+            --jq 'map(select(.isCrossRepository | not)) | .[0].number // empty')
           if [ -z "$PR_NUMBER" ]; then
             gh pr create --head "$RELEASE_BRANCH" --base main --title "$TITLE" --body "$BODY"
           else
