@@ -405,6 +405,27 @@ class TestProcessRequest:
         assert "model" in exc_info.value.detail.lower()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("model", [["a"], {"name": "a"}, 5, 1.5, True, None, ""])
+    async def test_model_that_is_not_a_non_empty_string_returns_400(self, mock_request, mock_emitter, mock_span, model):
+        mock_request.json = AsyncMock(
+            return_value={"model": model, "messages": [{"role": "user", "content": "Hello"}], "max_tokens": 1024}
+        )
+
+        with patch("luthien_proxy.pipeline.anthropic_processor.tracer") as mock_tracer:
+            mock_tracer.start_as_current_span.return_value.__enter__ = MagicMock(return_value=mock_span)
+            mock_tracer.start_as_current_span.return_value.__exit__ = MagicMock(return_value=False)
+
+            with pytest.raises(HTTPException) as exc_info:
+                await _process_request(
+                    request=mock_request,
+                    call_id="test-call-id",
+                    emitter=mock_emitter,
+                )
+
+        assert exc_info.value.status_code == 400
+        assert "model" in exc_info.value.detail
+
+    @pytest.mark.asyncio
     async def test_missing_messages_returns_400(self, mock_request, mock_emitter, mock_span):
         """Test that missing messages field returns 400 error."""
         invalid_body = {

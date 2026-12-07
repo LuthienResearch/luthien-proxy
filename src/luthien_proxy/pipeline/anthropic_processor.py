@@ -736,6 +736,8 @@ async def _process_request(
         # Validate required fields
         if "model" not in body:
             raise HTTPException(status_code=400, detail="Missing required field: model")
+        if not isinstance(body["model"], str) or not body["model"]:
+            raise HTTPException(status_code=400, detail="Invalid field: model must be a non-empty string")
         if "messages" not in body:
             raise HTTPException(status_code=400, detail="Missing required field: messages")
         if "max_tokens" not in body:
