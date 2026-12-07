@@ -547,6 +547,40 @@ class TestThinking:
             {"type": "text", "text": dropped_thinking_message(2)},
         ]
 
+    def test_reasoning_after_a_changed_block_is_removed(self):
+        builder = AnthropicMessageBuilder()
+        builder.record_changed_block()
+        assert builder.commit_thinking(_buffered_thinking("later")) == []
+        assert builder.committed_descriptors == ()
+
+    def test_reasoning_queued_after_a_changed_block_is_removed(self):
+        builder = AnthropicMessageBuilder()
+        builder.buffer_tool(id="t1", name="Bash", input_json="{}")
+        builder.record_changed_block()
+        builder.buffer_thinking(_buffered_thinking("next"))
+        builder.buffer_tool(id="t2", name="Read", input_json="{}")
+        events = builder.finalize(_delta("tool_use"))
+        assert _start_types(events) == ["tool_use", "tool_use"]
+
+    def test_reasoning_after_a_blocked_tool_is_removed_non_streaming(self):
+        builder = AnthropicMessageBuilder()
+        builder.record_blocked_tool("Bash")
+        builder.commit_reasoning_block(cast(dict, {"type": "thinking", "thinking": "b", "signature": "s"}))  # type: ignore[arg-type]
+        builder.buffer_tool(id="t2", name="Read", input_json="{}")
+        result = builder.to_anthropic_response(_response_template())
+        assert [b["type"] for b in result["content"]] == ["text", "tool_use"]
+
+    def test_reasoning_queued_before_a_changed_block_keeps_its_place(self):
+        builder = AnthropicMessageBuilder()
+        assert not builder.has_changed_block
+        builder.buffer_tool(id="t1", name="Bash", input_json="{}")
+        builder.buffer_thinking(_buffered_thinking("next"))
+        builder.record_changed_block()
+        builder.buffer_tool(id="t2", name="Safe", input_json="{}")
+        events = builder.finalize(_delta("tool_use"))
+        assert builder.has_changed_block
+        assert _start_types(events) == ["tool_use", "thinking", "tool_use"]
+
     def test_judge_failure_keeps_the_fallback_text(self):
         builder = AnthropicMessageBuilder()
         builder.set_fallback_text("judge down")

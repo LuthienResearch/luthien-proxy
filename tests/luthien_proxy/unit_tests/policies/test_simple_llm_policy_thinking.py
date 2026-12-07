@@ -346,3 +346,146 @@ class TestNonStreaming:
 
         assert result["content"] == [thinking]
         judge.assert_not_awaited()
+
+
+def _stream_events(content: list[dict[str, Any]]) -> list[MessageStreamEvent]:
+    events: list[MessageStreamEvent] = []
+    for index, block in enumerate(content):
+        if block["type"] == "thinking":
+            events += _thinking(index, block["thinking"])
+        elif block["type"] == "redacted_thinking":
+            events += _redacted(index)
+        elif block["type"] == "text":
+            events += _text(index, block["text"])
+        else:
+            events += _tool(index, name=block["name"])
+    return events
+
+
+def _stream_shape(events: list[MessageStreamEvent]) -> list[str]:
+    shape: list[str] = []
+    for event in events:
+        if isinstance(event, RawContentBlockStartEvent):
+            block = event.content_block
+            shape.append(f"tool_use:{block.name}" if block.type == "tool_use" else block.type)
+        elif isinstance(event, RawContentBlockDeltaEvent) and event.delta.type in ("thinking_delta", "text_delta"):
+            shape[-1] += f":{getattr(event.delta, 'thinking', None) or getattr(event.delta, 'text', '')}"
+    return shape
+
+
+def _response_shape(content: list[dict[str, Any]]) -> list[str]:
+    labels = {"thinking": "thinking", "text": "text", "tool_use": "name"}
+    return [f"{b['type']}:{b[labels[b['type']]]}" if b["type"] in labels else b["type"] for b in content]
+
+
+async def _both_paths(
+    content: list[dict[str, Any]], decide: Any, *, judge_thinking: bool = True
+) -> tuple[list[str], list[str]]:
+    stop_reason = "tool_use" if content[-1]["type"] == "tool_use" else "end_turn"
+
+    policy, ctx = _policy(judge_thinking), make_policy_context()
+    with patch.object(policy, "_judge_block", AsyncMock(side_effect=decide)):
+        streamed = await _stream(policy, ctx, [*_stream_events(content), message_delta(stop_reason)])
+    validate_anthropic_event_ordering(full_stream(streamed)).assert_valid()
+
+    policy, ctx = _policy(judge_thinking), make_policy_context()
+    response: dict[str, Any] = {"content": [dict(block) for block in content], "stop_reason": stop_reason}
+    with patch.object(policy, "_judge_block", AsyncMock(side_effect=decide)):
+        result = await policy.on_anthropic_response(response, ctx)
+
+    return _stream_shape(streamed), _response_shape(result["content"])
+
+
+def _decide(**by_prefix: JudgeAction) -> Any:
+    async def decide(descriptor: BlockDescriptor, previous: Any, context: Any) -> JudgeAction:
+        for prefix, action in by_prefix.items():
+            if descriptor.content.startswith(prefix):
+                return action
+        return PASS
+
+    return decide
+
+
+def _reasoning(text: str) -> dict[str, Any]:
+    return {"type": "thinking", "thinking": text, "signature": "sig"}
+
+
+def _call(name: str) -> dict[str, Any]:
+    return {"type": "tool_use", "id": f"toolu_{name}", "name": name, "input": {"command": "ls"}}
+
+
+TO_TEXT = JudgeAction(action="replace", blocks=(ReplacementBlock(type="text", text="rewritten"),))
+TO_TOOL = JudgeAction(action="replace", blocks=(ReplacementBlock(type="tool_use", name="Safe", input={}),))
+JUDGE_FAILED = JudgeAction(action="block", judge_failed=True)
+INTERLEAVED = [_reasoning("a"), _call("Bash"), _reasoning("b"), _call("Read")]
+
+
+@pytest.mark.parametrize("judge_thinking", [True, False])
+class TestReasoningAfterChangedBlock:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("first_tool", "expected"),
+        [
+            (TO_TEXT, ["thinking:a", "text:rewritten", "tool_use:Read"]),
+            (TO_TOOL, ["thinking:a", "tool_use:Safe", "tool_use:Read"]),
+            (
+                JUDGE_FAILED,
+                ["thinking:a", f"text:{blocked_tools_judge_failed_message(['Bash'])}", "tool_use:Read"],
+            ),
+        ],
+    )
+    async def test_reasoning_after_a_changed_tool_is_removed(
+        self, judge_thinking: bool, first_tool: JudgeAction, expected: list[str]
+    ):
+        streamed, response = await _both_paths(INTERLEAVED, _decide(Bash=first_tool), judge_thinking=judge_thinking)
+
+        assert streamed == expected
+        assert response == expected
+
+    @pytest.mark.asyncio
+    async def test_reasoning_before_a_replaced_tool_keeps_its_place(self, judge_thinking: bool):
+        streamed, response = await _both_paths(INTERLEAVED, _decide(Read=TO_TOOL), judge_thinking=judge_thinking)
+
+        assert streamed == response == ["thinking:a", "tool_use:Bash", "thinking:b", "tool_use:Safe"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            (TO_TEXT, ["thinking:a", "text:rewritten", "tool_use:Bash", "tool_use:Read"]),
+            (JUDGE_FAILED, ["thinking:a", "tool_use:Bash", "tool_use:Read"]),
+        ],
+    )
+    async def test_reasoning_after_changed_text_is_removed(
+        self, judge_thinking: bool, text: JudgeAction, expected: list[str]
+    ):
+        content = [_reasoning("a"), {"type": "text", "text": "hi"}, _call("Bash"), _reasoning("b"), _call("Read")]
+        streamed, response = await _both_paths(content, _decide(hi=text), judge_thinking=judge_thinking)
+
+        assert streamed == expected
+        assert response == expected
+
+    @pytest.mark.asyncio
+    async def test_reasoning_before_any_tool_is_removed_after_changed_text(self, judge_thinking: bool):
+        redacted = {"type": "redacted_thinking", "data": "enc"}
+        content = [{"type": "text", "text": "hi"}, _reasoning("a"), redacted, _call("Bash")]
+        streamed, response = await _both_paths(content, _decide(hi=TO_TEXT), judge_thinking=judge_thinking)
+
+        assert streamed == response == ["text:rewritten", "tool_use:Bash"]
+
+
+class TestBothPathsAgree:
+    @pytest.mark.asyncio
+    async def test_redacted_thinking_after_a_dropped_block_is_removed(self):
+        content = [_reasoning("bad"), {"type": "redacted_thinking", "data": "enc"}, {"type": "text", "text": "hi"}]
+        streamed, response = await _both_paths(content, _decide(bad=DROP))
+
+        assert streamed == response == ["text:hi", f"text:{dropped_thinking_message(2)}"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("judge_thinking", [True, False])
+    async def test_unchanged_interleaved_turn_is_replayed_as_sent(self, judge_thinking: bool):
+        content = [*INTERLEAVED[:3], {"type": "redacted_thinking", "data": "enc"}, INTERLEAVED[3]]
+        streamed, response = await _both_paths(content, _decide(), judge_thinking=judge_thinking)
+
+        assert streamed == response == _response_shape(content)

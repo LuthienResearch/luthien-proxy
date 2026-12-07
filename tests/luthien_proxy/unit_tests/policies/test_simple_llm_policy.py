@@ -17,7 +17,7 @@ from anthropic.types import (
     RawContentBlockStartEvent,
     RawContentBlockStopEvent,
     RawMessageDeltaEvent,
-    RedactedThinkingBlock,
+    ServerToolUseBlock,
     SignatureDelta,
     TextDelta,
     ThinkingBlock,
@@ -707,12 +707,12 @@ class TestMultiBlockReplacementIndices:
         validate_anthropic_event_ordering(full_stream(all_events)).assert_valid()
 
     @pytest.mark.asyncio
-    async def test_redacted_thinking_after_multi_replace_uses_shifted_index(self):
-        """Redacted-thinking block (not judged) must apply index_shift.
+    async def test_passthrough_block_after_multi_replace_uses_shifted_index(self):
+        """A passthrough block (not judged) must apply index_shift.
 
         text@0 → replace([A, B]) emits at [0, 1] and shifts; a subsequent
-        redacted_thinking@1 (opaque, nothing to judge) must emit at shifted
-        index 2, not collide at 1.
+        server_tool_use@1 (nothing to judge) must emit at shifted index 2,
+        not collide at 1.
         """
         policy = _make_policy()
         ctx = _make_context()
@@ -728,14 +728,14 @@ class TestMultiBlockReplacementIndices:
             await policy.on_anthropic_stream_event(cast(MessageStreamEvent, text_delta("draft", 0)), ctx)
             replace_events = await policy.on_anthropic_stream_event(cast(MessageStreamEvent, block_stop(0)), ctx)
 
-            redacted_start = RawContentBlockStartEvent(
+            passthrough_start = RawContentBlockStartEvent(
                 type="content_block_start",
                 index=1,
-                content_block=RedactedThinkingBlock(type="redacted_thinking", data="enc"),
+                content_block=ServerToolUseBlock(type="server_tool_use", id="srvtoolu_1", name="web_search", input={}),
             )
-            redacted_stop = RawContentBlockStopEvent(type="content_block_stop", index=1)
-            t_start = await policy.on_anthropic_stream_event(cast(MessageStreamEvent, redacted_start), ctx)
-            t_stop = await policy.on_anthropic_stream_event(cast(MessageStreamEvent, redacted_stop), ctx)
+            passthrough_stop = RawContentBlockStopEvent(type="content_block_stop", index=1)
+            t_start = await policy.on_anthropic_stream_event(cast(MessageStreamEvent, passthrough_start), ctx)
+            t_stop = await policy.on_anthropic_stream_event(cast(MessageStreamEvent, passthrough_stop), ctx)
 
             msg_events = await policy.on_anthropic_stream_event(
                 cast(MessageStreamEvent, message_delta("end_turn")), ctx
@@ -743,7 +743,7 @@ class TestMultiBlockReplacementIndices:
 
         all_events = replace_events + t_start + t_stop + msg_events
         starts = [e.index for e in all_events if isinstance(e, RawContentBlockStartEvent)]
-        assert starts == [0, 1, 2], f"Redacted-thinking passthrough must emit at index+shift=2, got starts {starts}"
+        assert starts == [0, 1, 2], f"Passthrough block must emit at index+shift=2, got starts {starts}"
         validate_anthropic_event_ordering(full_stream(all_events)).assert_valid()
 
     @pytest.mark.asyncio

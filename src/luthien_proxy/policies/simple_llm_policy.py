@@ -266,6 +266,7 @@ class SimpleLLMPolicy(BasePolicy, AnthropicHookPolicy):
         which replacement blocks are emitted. Returns the streaming events
         emitted by `commit_text`; non-streaming callers ignore the result.
         """
+        builder.record_changed_block()
         events: list[MessageStreamEvent] = []
         for rblock in action.blocks or ():
             if rblock.type == "text":
@@ -346,11 +347,13 @@ class SimpleLLMPolicy(BasePolicy, AnthropicHookPolicy):
                     builder.commit_text(block.get("text", ""))
             elif action.action == "replace":
                 self._apply_replacement_to_builder(builder, action)
-            elif action.action == "block" and block_type == "tool_use":
+            elif block_type == "tool_use":
                 builder.record_blocked_tool(
                     str(block.get("name", "") or ""),
                     judge_failed=action.judge_failed,
                 )
+            else:
+                builder.record_changed_block()
 
         if judge_error_occurred:
             if self._config.on_error == "pass":
@@ -398,14 +401,13 @@ class SimpleLLMPolicy(BasePolicy, AnthropicHookPolicy):
             builder.begin_text_buffer(event.index)
             return []
 
-        block_type = getattr(cb, "type", None)
-        judged_thinking = block_type == "thinking" and self._config.judge_thinking
-        # Reasoning after a tool_use is held so it keeps its place among the tools.
-        if judged_thinking or (block_type in ("thinking", "redacted_thinking") and state.tool_seen):
+        # Reasoning is held when it is judged or comes after a tool_use or a changed block.
+        held = self._config.judge_thinking or state.tool_seen or builder.has_changed_block
+        if getattr(cb, "type", None) in ("thinking", "redacted_thinking") and held:
             builder.begin_thinking_buffer(event.index, event)
             return []
 
-        # Passthrough (unjudged reasoning before any tool, future block types).
+        # Passthrough (reasoning that isn't held, future block types).
         return builder.passthrough_start(event)
 
     def _handle_block_delta(
@@ -462,6 +464,7 @@ class SimpleLLMPolicy(BasePolicy, AnthropicHookPolicy):
             return state.builder.commit_text(text)
         if action.action == "replace":
             return self._apply_replacement_to_builder(state.builder, action)
+        state.builder.record_changed_block()
         return []  # blocked text — suppress
 
     async def _handle_thinking_stop(

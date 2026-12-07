@@ -24,8 +24,9 @@ block shows up in a new place (see
 `tests/luthien_proxy/e2e_tests/real_anthropic/probe_thinking_position.py`).
 Where it can't keep its place it is removed instead, which the API accepts
 for the last reasoning blocks of a turn. That covers reasoning with no tool
-after it, reasoning queued behind text or a marker, and reasoning that
-follows a dropped block. If any thinking block was dropped, the builder blocks the
+after it, reasoning queued behind text or a marker, reasoning that follows a
+dropped block, and reasoning that follows a text or tool_use block the policy
+replaced or left out. If any thinking block was dropped, the builder blocks the
 tool calls of that turn as well, because the reasoning that led to them
 did not pass.
 
@@ -198,6 +199,7 @@ class _BuilderState:
     dropped_thinking: int = 0
     dropped_thinking_judge_failed: bool = False
     tail_displaced: bool = False
+    upstream_changed: bool = False
     pending_warning_text: str | None = None
     pending_fallback_text: str | None = None
     next_output_index: int = 0
@@ -214,6 +216,8 @@ class AnthropicMessageBuilder:
         - `commit_text(text)` — record a text block (emits now or buffers)
         - `buffer_tool(id, name, input_json)` — record a tool_use (always buffers)
         - `record_blocked_tool(name, judge_failed)` — record that a tool was blocked
+        - `record_changed_block()` - an upstream text or tool_use block was replaced or left out;
+          reasoning that comes after it is removed
         - `commit_thinking(buffered)` / `buffer_thinking(buffered)` - a judged-pass reasoning
           block, emitted now (before any tool) or queued in upstream order among the tools;
           never moved, and removed if it can't keep its place
@@ -299,7 +303,7 @@ class AnthropicMessageBuilder:
 
     def commit_thinking(self, buffered: "BufferedThinking") -> list[MessageStreamEvent]:
         """Re-emit a judged-pass thinking block now, verbatim, with a rewritten index."""
-        if self._follows_dropped_thinking():
+        if self._cannot_keep_reasoning():
             return []
         self._state.committed_descriptors.append(_descriptor_from_thinking(buffered))
         return self._emit_thinking_now(buffered)
@@ -311,7 +315,7 @@ class AnthropicMessageBuilder:
         tools, so interleaved thinking keeps the order the next turn expects.
         With ``as_context=False`` later judges see the block but not its text.
         """
-        if self._follows_dropped_thinking():
+        if self._cannot_keep_reasoning():
             return
         self._state.tail.append(buffered)
         descriptor = _descriptor_from_thinking(buffered)
@@ -326,7 +330,7 @@ class AnthropicMessageBuilder:
         or after the tools already buffered if upstream sent it after one.
         With ``as_context=False`` later judges see the block but not its text.
         """
-        if self._follows_dropped_thinking():
+        if self._cannot_keep_reasoning():
             return
         if self.has_buffered_tool:
             self._state.tail.append(block)
@@ -381,6 +385,11 @@ class AnthropicMessageBuilder:
         return any(isinstance(item, _QueuedTool) for item in self._state.tail)
 
     @property
+    def has_changed_block(self) -> bool:
+        """True once an upstream text or tool_use block was replaced or left out."""
+        return self._state.upstream_changed
+
+    @property
     def has_emitted_anything(self) -> bool:
         """True once any block has been registered (text, tool, passthrough, blocked record).
 
@@ -412,6 +421,11 @@ class AnthropicMessageBuilder:
     def record_blocked_tool(self, name: str, *, judge_failed: bool = False) -> None:
         """Record that a tool was blocked. Surfaces as a consolidated marker at finalize."""
         self._state.blocked_tools.append(_BlockedToolRecord(name=name, judge_failed=judge_failed))
+        self.record_changed_block()
+
+    def record_changed_block(self) -> None:
+        """Record that an upstream text or tool_use block was replaced or left out."""
+        self._state.upstream_changed = True
 
     def note_judge_unavailable(self, text: str) -> None:
         """Queue a judge-unavailable warning text block for emission at finalize.
@@ -649,6 +663,15 @@ class AnthropicMessageBuilder:
         if not self._state.dropped_thinking:
             return False
         self._state.dropped_thinking += 1
+        return True
+
+    def _cannot_keep_reasoning(self) -> bool:
+        """True when a reasoning block arriving now has lost the content it was bound to."""
+        if self._follows_dropped_thinking():
+            return True
+        if not self._state.upstream_changed:
+            return False
+        logger.warning("Removed a reasoning block that follows a replaced or blocked block")
         return True
 
     def _replayable_tail(self) -> list["_TailItem"]:
