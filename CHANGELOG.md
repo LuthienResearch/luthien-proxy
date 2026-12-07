@@ -2,6 +2,88 @@
 
 ## Unreleased | TBA
 
+## 4.0.1 | 2026-12-07
+
+### Features
+
+- **Opt-in passthrough fallback** (`PASSTHROUGH_FALLBACK_ENABLED`, default off): when a policy-modified request is rejected upstream with a request-shaped 4xx (400/404/413/422), the gateway can retry once with the original, pre-policy request
+  - Double opt-in: the flag must be on AND the active policy must declare its request edits safe to lose (`passthrough_fallback_safe = True` on the policy class; default `False`). In a policy chain every sub-policy must opt in. No shipped request-rewriting policy opts in, so the fallback never undoes a redaction, model restriction, or other request-side safety edit
+  - Fail-open when it fires: the policy's request edits are discarded for that request. Response-side policy behavior (response rewrites, blocks) still applies to the fallback response
+  - Fires only when the policy actually changed the request; streaming falls back only before any backend event arrived
+  - Observable: WARNING log, a `pipeline.passthrough_fallback` event, and `transaction.request_recorded` names the original as the request actually sent, with a `passthrough_fallback` block holding the rejected request and the upstream status and message
+  - Runtime-settable: anyone with the admin API key can toggle the flag at runtime via the admin config API (no restart)
+  - No shipped policy that edits requests opts in yet, so with today's policies the fallback never fires; it ships as a safe mechanism for policies whose request edits are cosmetic. A unit test enforces that any policy that opts in never modifies requests. (#797)
+
+### Fixes
+
+- **Capture reasoning blocks from streaming responses**: `thinking` and `redacted_thinking` content blocks were dropped when rebuilding a streamed response for conversation history, so a streamed call recorded a complete-looking response with no reasoning content. The non-streaming path already stored them verbatim, so history was inconsistent between the two.
+  - `thinking` blocks accumulate `thinking_delta` text and record the `signature_delta` value.
+  - `redacted_thinking` blocks keep their opaque `data` payload.
+  - Block ordering is unchanged, so reasoning blocks still precede visible text.
+- **Docker images publish on version tags again**: the build job skipped any push whose commit message contained `[skip auto-tag-proxy]`, which also matched release-tag pushes (the tag points at that changelog commit), so versioned images were never built. Tag pushes now always build.
+- **Proxy releases work again with the protected `main` branch**: `auto-tag-proxy.yml` pushed its compiled changelog commit straight to `main`, which the branch rules reject, so no release was tagged after `v4.0.0`. It now opens a `chore(release): vX.Y.Z` PR instead, and tags the release once that PR is merged.
+- **Span events no longer spread the whole event payload into OTel attributes** (`observability/emitter.py`)
+  - Nested dicts (`payload`, `original_request`, `final_request`) and `None` fields (`user_id`, `session_id`) made the SDK log `Invalid type dict|NoneType for attribute ...` for every such key on every event and drop the key anyway.
+  - The span event now carries the payload's scalar fields (and homogeneous scalar lists); the full payload still reaches the stdout, database and publisher sinks.
+- **History time filter on SQLite**: the session list `from`/`to` bounds are compared as timestamps through `strftime`, not as raw text
+  - a row stored with a space separator (sqlite3's datetime adapter) was dropped by a `from` bound earlier on the same date, and a later same-day row passed a `to` bound
+  - the filter takes a session's latest event in time order, not by text, when stored formats are mixed
+  - milliseconds are kept, so results inside the boundary second match Postgres down to the millisecond (#828)
+- **`/v1/{path}` passthrough is now an allowlist**: the catch-all forwards only the non-generation endpoints Claude Code needs (`POST /v1/messages/count_tokens`, `GET /v1/models`, `GET /v1/models/{id}`) and answers 404 for everything else, so generation requests can only go through `/v1/messages` and the policy pipeline (#829)
+- **Re-running `luthien onboard --docker` works on an existing install**: onboard wrote a new `POSTGRES_PASSWORD` on every run, but the Postgres volume keeps the password it was created with, so migrations failed with `password authentication failed` and the gateway never started. Onboard now starts the database first and sets its password to the one in `.env`, over the container's local socket
+  - Works after switching from local mode back to Docker, and when `.env` was deleted
+  - Docker onboard now also resets `POLICY_CONFIG` to the path inside the container, so a host path left by local mode no longer stops the gateway with `Policy config not found`
+- **Add missing index on `request_logs.created_at`**: `request_logs` had no
+index on `created_at`, so any time-windowed query against it (notably the
+capture-liveness monitor's "any rows in the last 15 minutes" check, run every
+5 minutes) forced a full-table `Parallel Seq Scan` -- a fixed, ever-growing
+cost independent of live traffic. Adds `idx_request_logs_created_at` via
+`CREATE INDEX CONCURRENTLY` so it can build against the live production table
+without blocking writes. (#811)
+- **Session preview ReDoS**: `<system-reminder>` stripping is now linear (#826)
+- **SQLite timestamps**: Store `datetime` bind parameters as ISO-8601 with a `T` separator so `created_at` range filters compare correctly on SQLite. Previously a `datetime` bind was stored with a space separator (stdlib `sqlite3`'s legacy adapter), which sorts before the `T` form used by `.isoformat()` comparisons, silently breaking session-search time-range filters and (had it shipped without the accompanying migration) retention cutoffs against existing data. Migration 024 backfills existing `conversation_calls`/`conversation_events`/`session_summaries` timestamps to the `T` form so old and new rows compare consistently, and also backfills `request_logs.started_at`/`completed_at`: that column's write path (`to_timestamp(?)`, translated to SQLite's native `datetime(?, 'unixepoch')`) always emitted the space form regardless of the adapter fix above, so it is now wrapped to emit `T`-separated values too, keeping old and new `request_logs` rows consistent against `request_log/service.py`'s `after`/`before` filters. (#806)
+- **Localhost bypass hardening**: more forwarding headers now turn the localhost auth bypass off. The denylist adds `Via`, the CDN client-IP headers `CF-Connecting-IP`, `True-Client-IP` and `Fastly-Client-IP`, and `X-Client-IP` and `X-Cluster-Client-IP` from load balancers and frameworks
+  - Any `X-Forwarded-*` or `X-Original-*` header now counts, so new headers in those families don't need a list update (#830)
+- **Preserve observability payloads containing NUL characters**: Replace PostgreSQL-incompatible NUL characters with visible replacement characters before JSONB writes, and record the replacement count in stored payloads.
+- **`docker/run-migrations.sh` no longer swallows failed migrations**: `psql -f`
+ran without `-v ON_ERROR_STOP=1`, so a migration file with a failing
+statement would print the error, keep executing later statements in the same
+file, and still exit 0 -- letting the migration get recorded as applied in
+`_migrations` despite having failed. Every `psql` call in the script now goes
+through an `ON_ERROR_STOP=1` wrapper, and the one remaining pipe that could
+mask a `psql` failure (the "already applied?" check, previously
+`psql ... | tr -d ' '`) was replaced with `-t -A` so nothing sits between
+`psql`'s exit code and the script.
+  - Also closes the `CREATE INDEX CONCURRENTLY IF NOT EXISTS` retry trap:
+    that clause matches an existing index by name only, so an index left
+    INVALID by a previously interrupted concurrent build (dropped
+    connection, OOM, crash) is silently accepted as "already there" on a
+    retried deploy, with `ON_ERROR_STOP` never seeing an error to catch.
+    After a migration applies, the runner now scans it for any
+    `CREATE INDEX CONCURRENTLY` statements and refuses to record the
+    migration as applied unless `pg_index.indisvalid` is true for every
+    index it names. This specifically protects `idx_request_logs_created_at`
+    (#811) from silently shipping invalid. (#812)
+- **Client/network-lifecycle noise no longer burns Sentry quota**: `starlette.requests.ClientDisconnect` (the client walked away mid-body-read; always unhandled, never a proxy defect) is now dropped in `_sentry_before_send` only when *every* leaf exception in the event is ClientDisconnect — a mixed `ExceptionGroup(ClientDisconnect, RuntimeError)` still reports, since the `RuntimeError` is a genuine proxy-side failure riding alongside the disconnect. Mid-stream `httpx.TransportError`s (`RemoteProtocolError`, `ReadTimeout`, `ReadError`, ...) are now classified at the actual upstream call boundary: `AnthropicClient.complete`/`stream` wrap a transport failure from the real Anthropic connection into a distinct `AnthropicUpstreamTransportError`, which the streaming (`_build_error_event`), non-streaming (`_handle_anthropic_error`), AND the streaming completion-webhook/request-log status classification now all downgrade to 502/503 `api_connection_error` — matching the existing `AnthropicConnectionError` handling instead of falling through to an unclassified proxy 500. A raw `httpx.TransportError` from anywhere else (e.g. a policy's own outbound HTTP call) is not this type and stays on the error-level internal path. Malformed JSON in an incoming request (a client error, already returned to the client as an HTTP 400) now logs at warning instead of error. Genuine proxy bugs mid-stream still log at error and still report.
+- Stop Sentry capturing OpenTelemetry's own log noise: broadened the
+`opentelemetry.context` / `opentelemetry.sdk.trace.export` ignores to the
+whole `opentelemetry.*` logger namespace. OTel already handles its own
+context-detach and exporter/collector failures and logs them itself; via the
+logging integration these fired on ~every streaming request in one case
+(~86k events in 13h) and, separately, on every collector-side export
+rejection, and together exhausted the Sentry error quota. Telemetry-pipeline
+health is the collector's own monitors' job, not Sentry's. (#807)
+- **Streaming no longer dies on code-execution responses**: `_format_sse_event` dumped SDK events in python mode, so a `message_start` carrying the code-execution container's `expires_at` datetime crashed `json.dumps` mid-stream and the client's stream ended in a generic `api_error`. Events are now dumped with `model_dump(mode="json")`, which serializes every wire field to JSON-safe values.
+- **Webhook payloads now include thinking for streamed calls**: after #815, the rebuilt streamed response that webhooks receive includes `thinking` text and signatures (and `redacted_thinking` data), matching non-streaming calls. Previously these were excluded from streamed webhook payloads. Webhook receivers that store or forward payloads should expect the extra content.
+
+### Chores & Docs
+
+- **Claude review skips fork PRs instead of failing**: fork pull requests get no repository secrets, so the review job always failed on them. It now skips; maintainers review fork PRs by hand.
+- **certifi 2026.11.20**: Updated the trusted root CA bundle (was 2025.8.3), which stops trusting the emSign roots dropped after the eMudhra compromise and several retired roots
+- **ARCHITECTURE.md doc-drift fix**: Corrected the StringReplacementPolicy description from "Regex-based text substitution" to literal string find-and-replace, matching the code and README.md (#792)
+- **Security policy and Dependabot**: `SECURITY.md` explains how to report a vulnerability privately, and `.github/dependabot.yml` opens weekly dependency updates for Python (uv), the telemetry worker (npm), Docker base images and GitHub Actions, with minor and patch updates grouped into one pull request per ecosystem
+  - Postgres major versions and Python minor or major versions of the Docker base images are left out, since they need a data or runtime migration
+
 ## 4.0.0 | 2026-09-26
 
 ### Breaking Changes
