@@ -362,12 +362,15 @@ git push origin v<MAJOR>.<MINOR>.0
 
 ### What the automation does
 
-On every merge to main, `auto-tag-proxy.yml`:
-1. Skips if only CLI files changed
-2. Runs unit tests
-3. Compiles `changelog.d/` fragments into `CHANGELOG.md`
-4. Cuts `## Unreleased` → `## X.Y.Z | date`, commits with `[skip auto-tag-proxy]`
-5. Tags `vX.Y.Z`, pushes — triggers GitHub Release + Docker image publish to GHCR
+`main` only takes changes through a reviewed PR, so a release is a PR too. On every merge to main, `auto-tag-proxy.yml`:
+1. Tags `vX.Y.Z` if the newest `## X.Y.Z | date` section in `CHANGELOG.md` has no tag yet (a release PR was just merged) — triggers GitHub Release + Docker image publish to GHCR
+2. Skips the rest if only CLI files changed since the latest tag
+3. Runs unit tests
+4. Compiles `changelog.d/` fragments into `CHANGELOG.md`
+5. Cuts `## Unreleased` → `## X.Y.Z | date` and force-pushes that commit to the `release/proxy` branch
+6. Opens the `chore(release): vX.Y.Z` PR from `release/proxy`, or updates the open one
+
+To release, review and merge the open `chore(release)` PR. The CI GitHub App needs write access to contents and pull requests.
 
 Key files: `.github/workflows/auto-tag-proxy.yml`, `scripts/compile_changelog.py --cut-release`.
 

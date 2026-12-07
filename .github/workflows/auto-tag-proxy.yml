@@ -8,14 +8,14 @@ concurrency:
   group: auto-tag-proxy
   cancel-in-progress: false
 
+env:
+  RELEASE_BRANCH: release/proxy
+
 jobs:
-  auto-tag:
-    # Skip CI-authored changelog commits to avoid infinite loop
-    if: >-
-      !contains(github.event.head_commit.message, '[skip auto-tag-proxy]')
+  tag-merged-release:
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
 
     steps:
       - name: Generate token
@@ -24,6 +24,55 @@ jobs:
         with:
           app-id: ${{ secrets.CI_APP_ID }}
           private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}
+          permission-contents: write
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token }}
+
+      - name: Fetch tags
+        run: git fetch origin --tags --force
+
+      - name: Find the newest CHANGELOG release without a tag
+        id: merged
+        run: |
+          VERSION=$(sed -nE 's/^## ([0-9]+\.[0-9]+\.[0-9]+) \|.*/\1/p' CHANGELOG.md | head -1)
+          if [ -z "$VERSION" ] || git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
+            exit 0
+          fi
+          LATEST_TAG=$(git tag -l 'v[0-9]*' --sort=-v:refname | head -1)
+          NEWEST=$(printf '%s\n' "${LATEST_TAG#v}" "$VERSION" | sort -V | tail -1)
+          if [ -n "$LATEST_TAG" ] && [ "$NEWEST" != "$VERSION" ]; then
+            echo "::error::CHANGELOG.md release $VERSION is older than the latest tag $LATEST_TAG."
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Tag the merged release
+        if: steps.merged.outputs.version != ''
+        env:
+          VERSION: ${{ steps.merged.outputs.version }}
+        run: |
+          RELEASE_COMMIT=$(git log -1 --format=%H -S "## $VERSION |" -- CHANGELOG.md)
+          git tag "v$VERSION" "$RELEASE_COMMIT"
+          git push origin "v$VERSION"
+
+  open-release-pr:
+    needs: tag-merged-release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Generate token
+        id: app-token
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.CI_APP_ID }}
+          private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
 
       - uses: actions/checkout@v4
         with:
@@ -117,37 +166,22 @@ jobs:
         run: |
           git config user.name "luthien-ci[bot]"
           git config user.email "luthien-ci[bot]@users.noreply.github.com"
-
           git add CHANGELOG.md changelog.d/
+          git commit -m "chore(release): ${TAG}"
 
-          if git diff --cached --quiet; then
-            echo "No changelog changes to commit"
-          else
-            git commit -m "chore(release): compile changelog for ${TAG} [skip auto-tag-proxy]"
-          fi
-
-      - name: Rebase onto latest main and push
+      - name: Open or update the release PR
         if: steps.changes.outputs.count != '0'
         env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
           TAG: ${{ steps.bump.outputs.tag }}
-          TRIGGER_SHA: ${{ github.sha }}
         run: |
-          git fetch origin main
-
-          # If main advanced (e.g. previous auto-tag run pushed a changelog
-          # commit), rebase our changelog commit on top of the new HEAD.
-          if [ "$(git rev-parse origin/main)" != "$TRIGGER_SHA" ]; then
-            echo "main advanced — rebasing changelog commit"
-            if ! git rebase origin/main; then
-              echo "::error::Rebase failed (conflict). Skipping tag."
-              git rebase --abort
-              exit 1
-            fi
+          git push --force origin "HEAD:refs/heads/$RELEASE_BRANCH"
+          TITLE="chore(release): $TAG"
+          BODY="Compiles the changelog for $TAG. Merging this PR tags $TAG, which publishes the GitHub release and the Docker images."
+          PR_NUMBER=$(gh pr list --head "$RELEASE_BRANCH" --base main --state open --json number,isCrossRepository \
+            --jq 'map(select(.isCrossRepository | not)) | .[0].number // empty')
+          if [ -z "$PR_NUMBER" ]; then
+            gh pr create --head "$RELEASE_BRANCH" --base main --title "$TITLE" --body "$BODY"
+          else
+            gh pr edit "$PR_NUMBER" --title "$TITLE" --body "$BODY"
           fi
-
-          # Push changelog commit, then tag on the pushed commit. The
-          # concurrency group serializes runs, so no other auto-tag can
-          # interleave between these two pushes.
-          git push origin HEAD:main
-          git tag "$TAG"
-          git push origin "$TAG"
