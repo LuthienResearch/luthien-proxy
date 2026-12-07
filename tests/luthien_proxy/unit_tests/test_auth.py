@@ -139,6 +139,18 @@ class TestVerifyAdminTokenXApiKeyAuth:
             assert "Admin access required" in response.json()["detail"]
 
 
+class TestVerifyAdminTokenNonAsciiCredentials:
+    @pytest.mark.parametrize(
+        "headers",
+        [{"Authorization": "Bearer caf\u00e9".encode("latin-1")}, {"x-api-key": "caf\u00e9".encode("latin-1")}],
+    )
+    def test_non_ascii_credential_is_a_wrong_key(self, app_with_admin_key, headers):
+        with TestClient(app_with_admin_key) as client:
+            response = client.get("/test", headers=headers)
+
+        assert response.status_code == 403
+
+
 class TestVerifyAdminTokenMissingConfig:
     """Test behavior when admin key is not configured."""
 
@@ -254,6 +266,14 @@ class TestCheckAuthOrRedirectXApiKey:
         request = _make_request(headers={"x-api-key": ""})
         result = check_auth_or_redirect(request, admin_key="secret123")
         assert isinstance(result, RedirectResponse)
+
+
+class TestCheckAuthOrRedirectNonAscii:
+    @pytest.mark.parametrize("headers", [{"authorization": "Bearer caf\u00e9"}, {"x-api-key": "caf\u00e9"}])
+    def test_non_ascii_credential_redirects(self, headers):
+        result = check_auth_or_redirect(_make_request(headers=headers), admin_key="secret123")
+        assert isinstance(result, RedirectResponse)
+        assert result.status_code == 303
 
 
 class TestCheckAuthOrRedirectFallthrough:

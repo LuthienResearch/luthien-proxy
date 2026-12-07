@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
-import secrets
 import time
 
 import httpx
@@ -37,6 +36,7 @@ from luthien_proxy.policy_core.anthropic_execution_interface import (
 from luthien_proxy.rate_limit import TokenBucketRateLimiter
 from luthien_proxy.usage_telemetry.collector import UsageCollector
 from luthien_proxy.utils import db
+from luthien_proxy.utils.secret_compare import matches_secret
 from luthien_proxy.webhook.sender import WebhookSender
 
 router = APIRouter(tags=["gateway"])
@@ -65,6 +65,26 @@ def is_passthrough_allowed(method: str, path: str) -> bool:
 
 
 # === AUTH ===
+
+_CREDENTIAL_HEADERS = ("authorization", "x-api-key", "x-anthropic-api-key")
+_FORWARDED_CLIENT_HEADERS = ("anthropic-beta", "anthropic-version", "content-type")
+
+
+async def require_ascii_headers(request: Request) -> None:
+    """Refuse non-ASCII values in the headers /v1 routes compare or forward upstream.
+
+    The HTTP client can only send ASCII header values, so such a request could
+    never be forwarded; refusing it up front gives a 401/400 instead of a 500.
+    """
+    if not _all_values_ascii(request, _CREDENTIAL_HEADERS):
+        raise HTTPException(status_code=401, detail="Invalid API key")
+    if not _all_values_ascii(request, _FORWARDED_CLIENT_HEADERS):
+        raise HTTPException(status_code=400, detail="Header values must be ASCII")
+
+
+def _all_values_ascii(request: Request, names: tuple[str, ...]) -> bool:
+    """Check every occurrence of each header, since a repeated header may be read as its first or its last value."""
+    return all(value.isascii() for name in names for value in request.headers.getlist(name))
 
 
 async def get_request_credential(
@@ -101,14 +121,14 @@ async def verify_token(
     is_bearer = credential.credential_type == CredentialType.AUTH_TOKEN
 
     if credential_manager is None:
-        if api_key is not None and secrets.compare_digest(token, api_key):
+        if api_key is not None and matches_secret(token, api_key):
             return credential
         raise HTTPException(status_code=401, detail="Invalid API key")
 
     auth_mode = credential_manager.config.auth_mode
 
     if auth_mode == AuthMode.CLIENT_KEY:
-        if api_key is not None and secrets.compare_digest(token, api_key):
+        if api_key is not None and matches_secret(token, api_key):
             return credential
         raise HTTPException(status_code=401, detail="Invalid API key")
 
@@ -119,7 +139,7 @@ async def verify_token(
         return credential
 
     # BOTH mode: try the shared client key first, fall through to passthrough
-    if api_key is not None and secrets.compare_digest(token, api_key):
+    if api_key is not None and matches_secret(token, api_key):
         return credential
     if credential_manager.config.validate_credentials:
         if not await credential_manager.validate_credential(token, is_bearer=is_bearer):
@@ -171,7 +191,7 @@ async def resolve_anthropic_client(
 
     # Passthrough: forward the request credential to Anthropic.
     # The transport header is authoritative: Bearer = OAuth, x-api-key = API key.
-    matches_client_key = api_key is not None and secrets.compare_digest(token, api_key)
+    matches_client_key = api_key is not None and matches_secret(token, api_key)
     use_passthrough = not matches_client_key or auth_mode == AuthMode.PASSTHROUGH
     if use_passthrough:
         if is_bearer:
@@ -246,6 +266,7 @@ async def check_rate_limit(
 @router.post("/v1/messages")
 async def anthropic_messages(
     request: Request,
+    _ascii_headers: None = Depends(require_ascii_headers),
     _rate_limit: None = Depends(check_rate_limit),
     client_and_credential: tuple[AnthropicClient, Credential | None] = Depends(resolve_anthropic_client),
     anthropic_policy: AnthropicExecutionInterface = Depends(get_anthropic_policy),
@@ -279,6 +300,7 @@ async def anthropic_messages(
 async def proxy_passthrough(
     request: Request,
     path: str,
+    _ascii_headers: None = Depends(require_ascii_headers),
     _rate_limit: None = Depends(check_rate_limit),
 ):
     """Proxy the allowlisted non-generation /v1/* endpoints to Anthropic.
