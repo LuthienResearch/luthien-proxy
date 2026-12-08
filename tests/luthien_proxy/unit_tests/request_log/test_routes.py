@@ -5,17 +5,22 @@ Routes are tested by calling handler functions directly (not via TestClient)
 since admin auth is injected as a Depends() parameter.
 """
 
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
 
+from luthien_proxy.auth import verify_admin_token
+from luthien_proxy.dependencies import get_db_pool
 from luthien_proxy.request_log.models import (
     RequestLogDetailResponse,
     RequestLogEntry,
     RequestLogListResponse,
 )
-from luthien_proxy.request_log.routes import get_transaction, list_logs
+from luthien_proxy.request_log.routes import get_transaction, list_logs, router
+from luthien_proxy.utils.constants import SQL_BIGINT_MAX
 
 AUTH_TOKEN = "test-admin-key"
 
@@ -122,8 +127,8 @@ class TestListLogs:
                 user_id="user-2",
                 status=200,
                 model="gpt-4",
-                after="2026-01-01T00:00:00",
-                before="2026-02-01T00:00:00",
+                after=datetime(2026, 1, 1),
+                before=datetime(2026, 2, 1),
                 search="hello",
                 _=AUTH_TOKEN,
                 db_pool=mock_pool,
@@ -140,8 +145,8 @@ class TestListLogs:
             user_id="user-2",
             status=200,
             model="gpt-4",
-            after="2026-01-01T00:00:00",
-            before="2026-02-01T00:00:00",
+            after=datetime(2026, 1, 1),
+            before=datetime(2026, 2, 1),
             search="hello",
         )
 
@@ -233,3 +238,75 @@ class TestGetTransaction:
         assert exc_info.value.status_code == 500
         assert exc_info.value.detail == "Internal server error"
         assert "connection" not in exc_info.value.detail.lower()
+
+
+class TestListLogsQueryValidation:
+    """Query parameters are validated by FastAPI before the service runs."""
+
+    @pytest.fixture
+    def service(self):
+        with patch(
+            "luthien_proxy.request_log.routes.list_request_logs",
+            new_callable=AsyncMock,
+            return_value=RequestLogListResponse(logs=[], total=0, limit=50, offset=0),
+        ) as mock_service:
+            yield mock_service
+
+    @pytest.fixture
+    async def client(self, service):
+        app = FastAPI()
+        app.include_router(router)
+        app.dependency_overrides[verify_admin_token] = lambda: AUTH_TOKEN
+        app.dependency_overrides[get_db_pool] = lambda: MagicMock()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            yield client
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "params",
+        [
+            pytest.param({"offset": str(SQL_BIGINT_MAX + 1)}, id="offset-over-bigint"),
+            pytest.param({"offset": "99999999999999999999"}, id="offset-huge"),
+            pytest.param({"status": "99"}, id="status-below-100"),
+            pytest.param({"status": "600"}, id="status-above-599"),
+            pytest.param({"status": "99999999999999999999"}, id="status-huge"),
+            pytest.param({"after": "abc"}, id="after-text"),
+            pytest.param({"before": "2026-13-01"}, id="before-month-13"),
+            pytest.param({"after": "0001-01-01T00:00:00+14:00"}, id="after-before-year-1-in-utc"),
+            pytest.param({"before": "9999-12-31T23:59:59-12:00"}, id="before-after-year-9999-in-utc"),
+        ],
+    )
+    async def test_invalid_query_is_rejected_before_the_service_runs(self, client, service, params):
+        response = await client.get("/request-logs", params=params)
+
+        assert response.status_code == 422
+        service.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_boundary_values_reach_the_service(self, client, service):
+        response = await client.get(
+            "/request-logs",
+            params={
+                "offset": str(SQL_BIGINT_MAX),
+                "status": "599",
+                "after": "2026-01-01T00:00:00",
+                "before": "2026-02-01T00:00:00Z",
+            },
+        )
+
+        assert response.status_code == 200
+        kwargs = service.await_args.kwargs
+        assert kwargs["offset"] == SQL_BIGINT_MAX
+        assert kwargs["status"] == 599
+        assert kwargs["after"] == datetime(2026, 1, 1)
+        assert kwargs["before"] == datetime(2026, 2, 1, tzinfo=UTC)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "value",
+        ["0001-01-01T00:00:00", "0001-01-01T00:00:00Z", "9999-12-31T23:59:59.999999", "9999-12-31T23:59:59Z"],
+    )
+    async def test_dates_at_the_ends_of_the_calendar_are_accepted(self, client, service, value):
+        response = await client.get("/request-logs", params={"after": value, "before": value})
+
+        assert response.status_code == 200

@@ -132,3 +132,5 @@ HISTORY_SESSIONS_DEFAULT_LIMIT = 50
 
 # Maximum number of sessions allowed in history list endpoint.
 HISTORY_SESSIONS_MAX_LIMIT = 10000
+
+SQL_BIGINT_MAX = 2**63 - 1
