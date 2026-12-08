@@ -9,6 +9,7 @@ These tests focus on the HTTP layer - ensuring routes properly:
 - Return correct response models
 """
 
+import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -217,6 +218,41 @@ class TestSetPolicyRoute:
         assert exc_info.value.detail == "Internal server error"
         assert "connection" not in exc_info.value.detail.lower()
         assert "10.0.0.5" not in exc_info.value.detail
+
+
+class TestSetPolicyValidationErrors:
+    """A config rejected by a policy's own validator comes back as a serializable response."""
+
+    @pytest.mark.asyncio
+    async def test_validator_error_is_returned_as_json(self):
+        request = PolicySetRequest(
+            policy_class_ref="luthien_proxy.policies.string_replacement_policy:StringReplacementPolicy",
+            config={"replacements": [["only-one"]]},
+            enabled_by="test",
+        )
+
+        result = await set_policy(body=request, _=AUTH_TOKEN, manager=MagicMock())
+
+        assert result.success is False
+        assert result.error == "Validation error"
+        payload = json.loads(result.model_dump_json())
+        assert "must be a [from, to] pair" in payload["validation_errors"][0]["msg"]
+
+    @pytest.mark.asyncio
+    async def test_deeply_nested_invalid_config_is_returned_as_json(self):
+        nested: list = []
+        for _ in range(3000):
+            nested = [nested]
+        request = PolicySetRequest(
+            policy_class_ref="luthien_proxy.policies.string_replacement_policy:StringReplacementPolicy",
+            config={"replacements": nested},
+            enabled_by="test",
+        )
+
+        result = await set_policy(body=request, _=AUTH_TOKEN, manager=MagicMock())
+
+        assert result.success is False
+        assert json.loads(result.model_dump_json())["validation_errors"]
 
 
 class TestGetAvailableModels:

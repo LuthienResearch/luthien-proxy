@@ -8,11 +8,13 @@ import enum
 import logging
 import os
 import secrets
-from collections.abc import MutableMapping
+from collections.abc import MutableMapping, Sequence
 from contextlib import asynccontextmanager
+from typing import Any
 
 import uvicorn
 from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import HTTPException as FastAPIHTTPException
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -128,6 +130,10 @@ async def http_exception_handler(request: Request, exc: Exception) -> JSONRespon
     )
 
 
+def _with_json_safe_context(errors: Sequence[Any]) -> list[Any]:
+    return [{**error, "ctx": jsonable_encoder(error["ctx"])} if "ctx" in error else error for error in errors]
+
+
 async def request_validation_error_handler(request: Request, exc: Exception) -> JSONResponse:
     """Format RequestValidationErrors in Anthropic style for /v1/messages paths.
 
@@ -144,7 +150,7 @@ async def request_validation_error_handler(request: Request, exc: Exception) -> 
             },
         }
         return JSONResponse(status_code=422, content=content)
-    return JSONResponse(status_code=422, content={"detail": validation_exc.errors()})
+    return JSONResponse(status_code=422, content={"detail": _with_json_safe_context(validation_exc.errors())})
 
 
 def create_app(
