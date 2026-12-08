@@ -38,16 +38,17 @@ jobs:
 
           # Avoid duplicate comments
           EXISTING=$(gh pr view "$PR_NUMBER" --repo "$REPO" --json comments \
-            --jq '[.comments[] | select(.body | contains("Migration safety warning"))] | length')
+            --jq '[.comments[] | select(.author.login == "github-actions" and (.body | contains("Migration safety warning")))] | length')
 
           if [ "$EXISTING" -eq 0 ]; then
             FILE_LIST=$(echo "$MODIFIED_EXISTING" | sed 's/^/- `/' | sed 's/$/`/')
             BODY="**Migration safety warning** — This PR modifies existing migration files:
 
-$FILE_LIST
+          $FILE_LIST
 
-Applied migrations are tracked by content hash. Modifying them will break deployments unless a hash fixup is added to \`docker/run-migrations.sh\`.
+          Applied migrations are tracked by content hash. Modifying them will break deployments unless a hash fixup is added to \`docker/run-migrations.sh\`.
 
-If the change is comment-only or formatting, add a fixup entry. If the schema changed, create a new migration file instead."
-            gh pr comment "$PR_NUMBER" --repo "$REPO" --body "$BODY"
+          If the change is comment-only or formatting, add a fixup entry. If the schema changed, create a new migration file instead."
+            gh pr comment "$PR_NUMBER" --repo "$REPO" --body "$BODY" \
+              || echo "::warning::Could not post the migration safety comment (fork PRs get a read-only token)."
           fi
