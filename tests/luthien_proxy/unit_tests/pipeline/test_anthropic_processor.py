@@ -27,6 +27,7 @@ from fastapi.responses import JSONResponse
 from fastapi.responses import StreamingResponse as FastAPIStreamingResponse
 from httpx import Request as HttpxRequest
 from httpx import Response as HttpxResponse
+from starlette.requests import Request as StarletteRequest
 from tests.constants import DEFAULT_TEST_MODEL
 from tests.luthien_proxy.fixtures.policy_context import make_policy_context
 
@@ -172,6 +173,33 @@ class TestFormatSSEEvent:
         expires_at = data["message"]["container"]["expires_at"]
         assert isinstance(expires_at, str)
         assert expires_at.startswith("2026-08-12T11:14:56")
+
+
+_BODY_MARKER = "body-marker-7f3a"
+
+
+def _body_with(field: bytes) -> bytes:
+    return (
+        b'{"model":"claude-test","max_tokens":10,"messages":[{"role":"user","content":"'
+        + _BODY_MARKER.encode()
+        + b'"}],'
+        + field
+        + b"}"
+    )
+
+
+def _starlette_request(raw: bytes) -> StarletteRequest:
+    async def receive():
+        return {"type": "http.request", "body": raw, "more_body": False}
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/v1/messages",
+        "headers": [(b"content-type", b"application/json")],
+        "query_string": b"",
+    }
+    return StarletteRequest(scope, receive)
 
 
 class TestProcessRequest:
@@ -380,6 +408,69 @@ class TestProcessRequest:
         malformed_json_records = [r for r in caplog.records if "Malformed JSON" in r.message]
         assert malformed_json_records, f"expected a log record; got {[r.message for r in caplog.records]}"
         assert all(r.levelno == logging.WARNING for r in malformed_json_records)
+
+    async def _process(self, request, emitter, span):
+        with patch("luthien_proxy.pipeline.anthropic_processor.tracer") as mock_tracer:
+            mock_tracer.start_as_current_span.return_value.__enter__ = MagicMock(return_value=span)
+            mock_tracer.start_as_current_span.return_value.__exit__ = MagicMock(return_value=False)
+            return await _process_request(request=request, call_id="test-call-id", emitter=emitter)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            pytest.param(_body_with(b'"temperature":NaN'), id="nan"),
+            pytest.param(_body_with(b'"temperature":Infinity'), id="infinity"),
+            pytest.param(_body_with(b'"temperature":-Infinity'), id="minus-infinity"),
+            pytest.param(_body_with(b'"max_tokens":1e999'), id="number-out-of-range"),
+            pytest.param(_body_with(b'"metadata":{"deep":[{"x":-1e999}]}'), id="nested-number-out-of-range"),
+            pytest.param(_body_with(b'"system":"a\\ud800b"'), id="lone-high-surrogate"),
+            pytest.param(_body_with(b'"system":"a\\udc00b"'), id="lone-low-surrogate"),
+            pytest.param(_body_with(b'"system":"\\udc00\\ud800"'), id="reversed-surrogate-pair"),
+            pytest.param(_body_with(b'"metadata":{"\\ud800":"x"}'), id="lone-surrogate-in-key"),
+            pytest.param(_body_with(b'"system":"\xed\xa0\x80"'), id="surrogate-encoded-as-utf8-bytes"),
+            pytest.param(_body_with(b'"system":"\xff\xfe"'), id="invalid-utf8"),
+            pytest.param(_body_with(b'"max_tokens":' + b"9" * 5000), id="integer-too-long"),
+        ],
+    )
+    async def test_json_the_upstream_cannot_carry_returns_400(self, raw, mock_emitter, mock_span, caplog):
+        with caplog.at_level(logging.WARNING, logger="luthien_proxy.pipeline.anthropic_processor"):
+            with pytest.raises(HTTPException) as exc_info:
+                await self._process(_starlette_request(raw), mock_emitter, mock_span)
+
+        assert exc_info.value.status_code == 400
+        assert exc_info.value.detail == "Invalid JSON in request body"
+        mock_emitter.record.assert_not_called()
+        records = [r for r in caplog.records if "Malformed JSON" in r.message]
+        assert records and all(r.levelno == logging.WARNING for r in records)
+        assert not any(_BODY_MARKER in r.getMessage() for r in caplog.records)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("raw", "system"),
+        [
+            pytest.param(_body_with(b'"system":"\\ud83d\\ude00"'), "\U0001f600", id="escaped-surrogate-pair"),
+            pytest.param(_body_with('"system":"\U0001f600 é"'.encode()), "\U0001f600 é", id="utf8-emoji"),
+            pytest.param(_body_with(b'"system":"x"').decode().encode("utf-16"), "x", id="utf16-body"),
+            pytest.param(b"\xef\xbb\xbf" + _body_with(b'"system":"x"'), "x", id="utf8-bom"),
+        ],
+    )
+    async def test_valid_unicode_is_accepted(self, raw, system, mock_emitter, mock_span):
+        anthropic_request, _raw_http_request, _session_id, _user_id = await self._process(
+            _starlette_request(raw), mock_emitter, mock_span
+        )
+
+        assert anthropic_request["system"] == system
+
+    @pytest.mark.asyncio
+    async def test_large_finite_numbers_are_accepted(self, mock_emitter, mock_span):
+        raw = _body_with(b'"temperature":0.5,"metadata":{"big":' + b"9" * 4000 + b',"tiny":1e-300,"large":1e300}')
+
+        anthropic_request, _raw_http_request, _session_id, _user_id = await self._process(
+            _starlette_request(raw), mock_emitter, mock_span
+        )
+
+        assert anthropic_request["temperature"] == 0.5
 
     @pytest.mark.asyncio
     async def test_missing_model_returns_400(self, mock_request, mock_emitter, mock_span):
