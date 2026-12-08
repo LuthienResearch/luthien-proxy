@@ -389,9 +389,9 @@ class TestCreateApp:
         mock_db_pool.close.assert_not_called()
         mock_redis_client.close.assert_not_called()
 
-    @pytest.mark.asyncio
-    async def test_create_app_routes_included(self, policy_config_file, mock_db_pool, mock_redis_client):
+    def test_create_app_routes_included(self, policy_config_file, mock_db_pool, mock_redis_client):
         """Test that all expected routes are included."""
+        mock_redis_client.get = AsyncMock(return_value=None)
         app = create_app(
             api_key="test-key",
             admin_key=None,
@@ -400,13 +400,10 @@ class TestCreateApp:
             startup_policy_path=policy_config_file,
         )
 
-        routes = [getattr(route, "path", None) for route in app.routes]
-
-        # Check for key routes
-        assert "/health" in routes
-        assert "/" in routes
-        # Gateway routes (from gateway_router) - only /v1/messages
-        assert "/v1/messages" in routes or any("/v1/messages" in str(r) for r in routes if r)
+        with TestClient(app) as client:
+            assert client.get("/health").status_code == 200
+            assert client.get("/").status_code == 200
+            assert client.post("/v1/messages", json={}).status_code == 401
 
     def test_create_app_health_endpoint(self, policy_config_file, mock_db_pool, mock_redis_client):
         """/health is a dependency-free liveness probe: always {status, version} at 200.

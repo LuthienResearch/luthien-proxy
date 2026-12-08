@@ -86,8 +86,8 @@ class TestClientSetup:
         assert "{{BASE_URL}}" not in response.text
 
     @pytest.mark.asyncio
-    async def test_base_url_is_html_escaped(self, client: AsyncClient):
-        """HTML-special characters in the host header are escaped."""
+    async def test_hostile_host_header_is_not_reflected(self, client: AsyncClient):
+        """A host header carrying markup never reaches the page."""
         response = await client.get(
             "/client-setup",
             headers={"host": 'example.com"><script>alert(1)</script>'},
@@ -95,7 +95,7 @@ class TestClientSetup:
         assert response.status_code == 200
         body = response.text
         assert "<script>alert(1)</script>" not in body
-        assert "&lt;script&gt;" in body or "&#x27;" in body
+        assert 'example.com"' not in body
 
     @pytest.mark.asyncio
     async def test_x_forwarded_proto_https(self, client: AsyncClient):
