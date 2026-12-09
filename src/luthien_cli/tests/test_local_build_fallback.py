@@ -7,8 +7,10 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from luthien_cli.commands.onboard import _onboard_docker
+from luthien_cli.commands.onboard import _head_commit, _onboard_docker
 from luthien_cli.repo import ensure_repo_clone
+
+CLONE_COMMIT = "0123456789abcdef0123456789abcdef01234567"
 
 
 class TestLocalBuildFallback:
@@ -56,6 +58,12 @@ class TestLocalBuildFallback:
                 stdout="",
                 stderr="403 Forbidden",
             ),
+            subprocess.CompletedProcess(
+                args=["git", "rev-parse", "HEAD"],
+                returncode=0,
+                stdout=f"{CLONE_COMMIT}\n",
+                stderr="",
+            ),
             # docker compose build — succeeds
             subprocess.CompletedProcess(
                 args=["docker", "compose", "build"],
@@ -98,9 +106,12 @@ class TestLocalBuildFallback:
         # repo_path stays on the managed artifact dir (not the clone)
         assert config.repo_path == str(tmp_path)
         # Verify build was run against the clone dir
-        build_call = mock_run.call_args_list[1]
+        commit_call = mock_run.call_args_list[1]
+        assert commit_call[0][0] == ["git", "--git-dir", str(clone_dir / ".git"), "rev-parse", "HEAD"]
+        build_call = mock_run.call_args_list[2]
         assert build_call[0][0] == ["docker", "compose", "build"]
         assert build_call[1]["cwd"] == str(clone_dir)
+        assert build_call[1]["env"]["BUILD_COMMIT"] == CLONE_COMMIT
 
     @patch("luthien_cli.commands.onboard.click.confirm", return_value=False)
     @patch("luthien_cli.commands.onboard.subprocess.run")
@@ -154,6 +165,12 @@ class TestLocalBuildFallback:
                 stdout="",
                 stderr="403 Forbidden",
             ),
+            subprocess.CompletedProcess(
+                args=["git", "rev-parse", "HEAD"],
+                returncode=0,
+                stdout=f"{CLONE_COMMIT}\n",
+                stderr="",
+            ),
             # docker compose build — also fails
             subprocess.CompletedProcess(
                 args=["docker", "compose", "build"],
@@ -200,6 +217,53 @@ class TestLocalBuildFallback:
 
         printed = " ".join(str(call) for call in console.print.call_args_list)
         assert "Could not pull" not in printed
+
+
+def _make_repo_with_commit(path) -> str:
+    git = ["git", "-C", str(path), "-c", "user.name=t", "-c", "user.email=t@example.com"]
+    path.mkdir(parents=True, exist_ok=True)
+    subprocess.run([*git, "init", "-q"], check=True)
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", f"init {path.name}"], check=True)
+    return subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+
+
+class TestHeadCommit:
+    """Test the commit lookup that labels locally built images."""
+
+    def test_returns_full_sha_of_checked_out_commit(self, tmp_path):
+        expected = _make_repo_with_commit(tmp_path)
+
+        assert _head_commit(str(tmp_path)) == expected
+        assert len(expected) == 40
+
+    def test_not_a_git_repo_returns_unknown(self, tmp_path):
+        assert _head_commit(str(tmp_path)) == "unknown"
+
+    def test_missing_directory_returns_unknown(self, tmp_path):
+        assert _head_commit(str(tmp_path / "missing")) == "unknown"
+
+    def test_ignores_repository_in_parent_directory(self, tmp_path):
+        _make_repo_with_commit(tmp_path)
+        clone_without_git = tmp_path / "clone"
+        clone_without_git.mkdir()
+
+        assert _head_commit(str(clone_without_git)) == "unknown"
+
+    def test_ignores_broken_git_dir_inside_parent_repository(self, tmp_path):
+        _make_repo_with_commit(tmp_path)
+        clone_with_broken_git = tmp_path / "clone"
+        (clone_with_broken_git / ".git").mkdir(parents=True)
+
+        assert _head_commit(str(clone_with_broken_git)) == "unknown"
+
+    def test_ignores_inherited_git_dir(self, tmp_path, monkeypatch):
+        other_repo = tmp_path / "other"
+        _make_repo_with_commit(other_repo)
+        clone = tmp_path / "clone"
+        expected = _make_repo_with_commit(clone)
+        monkeypatch.setenv("GIT_DIR", str(other_repo / ".git"))
+
+        assert _head_commit(str(clone)) == expected
 
 
 class TestEnsureRepoClone:
