@@ -14,6 +14,8 @@ jobs:
       !contains(github.event.head_commit.message, '[skip auto-tag-proxy]')
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
     env:
       PGHOST: localhost
       PGPORT: "5432"
