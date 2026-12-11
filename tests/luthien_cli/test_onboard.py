@@ -213,6 +213,7 @@ def test_onboard_docker_failure(tmp_path):
         # pull fails, then build also fails (--yes auto-accepts the fallback)
         mock_run.side_effect = [
             MagicMock(returncode=1, stderr="compose error"),  # pull
+            MagicMock(returncode=0, stdout="0123456789abcdef0123456789abcdef01234567\n"),
             MagicMock(returncode=1, stdout="", stderr="build error"),  # build
         ]
         result = runner.invoke(cli, ["onboard", "--docker", "-y"])

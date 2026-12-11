@@ -176,6 +176,18 @@ def _ensure_docker_env(
     return pg_password
 
 
+def _head_commit(repo_path: str) -> str:
+    """Full commit SHA of repo_path's own .git, or "unknown" (the image default) if git can't tell."""
+    result = subprocess.run(
+        ["git", "--git-dir", str(Path(repo_path) / ".git"), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        return "unknown"
+    return result.stdout.strip()
+
+
 def _start_database(console: Console, repo_path: str, port_env: dict[str, str]) -> None:
     """Start only the Postgres container and wait until it is healthy."""
     with console.status("Starting database..."):
@@ -444,6 +456,7 @@ def _onboard_docker(
                     cwd=clone_path,
                     capture_output=True,
                     text=True,
+                    env={**os.environ, "BUILD_COMMIT": _head_commit(clone_path)},
                 )
             if build_result.returncode != 0:
                 output = (build_result.stdout or "") + (build_result.stderr or "")
