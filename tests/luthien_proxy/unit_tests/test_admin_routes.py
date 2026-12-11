@@ -1596,6 +1596,24 @@ class TestConfigRoutes:
         assert "cli" in exc_info.value.detail.lower()
 
     @pytest.mark.asyncio
+    async def test_put_config_non_boolean_value_for_bool_field_422(self):
+        from luthien_proxy.admin.routes import ConfigSetRequest, set_config_value
+        from luthien_proxy.config_registry import ConfigRegistry
+
+        settings = MagicMock()
+        settings.dogfood_mode = False
+        registry = ConfigRegistry(settings=settings, db_pool=MagicMock())
+        with pytest.raises(HTTPException) as exc_info:
+            await set_config_value(
+                body=ConfigSetRequest(value=[]),
+                key="dogfood_mode",
+                subject=AUTH_TOKEN,
+                registry=registry,
+            )
+        assert exc_info.value.status_code == 422
+        assert "Invalid boolean" in exc_info.value.detail
+
+    @pytest.mark.asyncio
     async def test_put_config_coerce_failure_422(self):
         from luthien_proxy.admin.routes import ConfigSetRequest, set_config_value
 

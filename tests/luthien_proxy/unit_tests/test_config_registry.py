@@ -270,6 +270,25 @@ class TestSetDbValue:
         assert registry._db_values["dogfood_mode"] == "true"
 
     @pytest.mark.asyncio
+    async def test_invalid_bool_is_rejected_before_any_write(self):
+        mock_pool = MagicMock()
+        mock_pool.execute = AsyncMock()
+        mock_db = MagicMock()
+        mock_db.get_pool = AsyncMock(return_value=mock_pool)
+
+        settings = _make_settings()
+        registry = ConfigRegistry(settings=settings, db_pool=mock_db)
+        registry._resolve_all()
+        before = registry.get("dogfood_mode")
+
+        with pytest.raises(ValueError, match="Invalid boolean"):
+            await registry.set_db_value("dogfood_mode", {})
+
+        mock_pool.execute.assert_not_called()
+        assert registry.get("dogfood_mode") == before
+        assert settings.dogfood_mode == before
+
+    @pytest.mark.asyncio
     async def test_delete_db_value(self):
         mock_pool = MagicMock()
         mock_pool.execute = AsyncMock()
@@ -411,6 +430,12 @@ class TestCoerce:
             coerce_value(meta, "tru")
         with pytest.raises(ValueError, match="Invalid boolean"):
             coerce_value(meta, "flase")
+
+    @pytest.mark.parametrize("raw", [0, 1, 2, -1, 0.0, 1.0, {}, [], [1], {"value": True}])
+    def test_bool_rejects_values_that_are_not_bool_or_string(self, raw):
+        meta = CONFIG_FIELDS_BY_NAME["dogfood_mode"]
+        with pytest.raises(ValueError, match="Invalid boolean"):
+            coerce_value(meta, raw)
 
     def test_str_passthrough(self):
         meta = CONFIG_FIELDS_BY_NAME["log_level"]
