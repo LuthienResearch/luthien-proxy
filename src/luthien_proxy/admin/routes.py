@@ -246,8 +246,8 @@ class AuthConfigUpdateRequest(BaseModel):
 
     auth_mode: str | None = Field(default=None, description="Auth mode: client_key, passthrough, or both")
     validate_credentials: bool | None = Field(default=None)
-    valid_cache_ttl_seconds: int | None = Field(default=None, gt=0)
-    invalid_cache_ttl_seconds: int | None = Field(default=None, gt=0)
+    valid_cache_ttl_seconds: int | None = Field(default=None, gt=0, le=2**31 - 1)
+    invalid_cache_ttl_seconds: int | None = Field(default=None, gt=0, le=2**31 - 1)
 
 
 class CachedCredentialResponse(BaseModel):

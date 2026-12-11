@@ -347,3 +347,7 @@ Policies using session-level state trackers (like `ConversationLinkPolicy`'s onc
 ---
 
 (Add gotchas as discovered with timestamps: YYYY-MM-DD)
+
+## SQLite write failures require explicit rollback (2026-12-11)
+
+The shared SQLite connection uses implicit transactions for standalone writes. A failed bind, constraint violation, write lock, or commit can leave that transaction open. Later explicit transactions then fail at BEGIN, including all EventEmitter history writes. Cancellation is a BaseException, so catching Exception alone also leaves partial writes behind for a later request to commit. SqliteConnection now rolls back standalone failures, covers BEGIN/body/COMMIT with cancellation-aware transaction cleanup, and rejects nested transactions before changing the outer transaction state. The pool lock serializes borrowers; recovery tests cover the next borrower after cancellation as well as history events after failed standalone writes. Auth-cache TTL inputs are bounded to the PostgreSQL signed INTEGER range before either database receives them.

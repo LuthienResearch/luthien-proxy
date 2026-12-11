@@ -199,9 +199,14 @@ class SqliteConnection:
         """Execute a query (INSERT/UPDATE/DELETE)."""
         translated, targs = _translate_params(query, args)
         targs = _convert_args(targs)
-        cursor = await self._conn.execute(translated, targs)
-        if not self._in_transaction:
-            await self._conn.commit()
+        try:
+            cursor = await self._conn.execute(translated, targs)
+            if not self._in_transaction:
+                await self._conn.commit()
+        except BaseException:
+            if not self._in_transaction:
+                await self._conn.rollback()
+            raise
         return f"OK {cursor.rowcount}"
 
     async def executescript(self, script: str) -> None:
@@ -215,12 +220,14 @@ class SqliteConnection:
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[None]:
         """Context manager for explicit transactions."""
+        if self._in_transaction:
+            raise RuntimeError("Nested SQLite transactions are not supported")
         self._in_transaction = True
-        await self._conn.execute("BEGIN")
         try:
+            await self._conn.execute("BEGIN")
             yield
             await self._conn.commit()
-        except Exception:
+        except BaseException:
             await self._conn.rollback()
             raise
         finally:
