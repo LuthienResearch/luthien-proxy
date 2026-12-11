@@ -97,6 +97,7 @@ filterwarnings = [
     "default::DeprecationWarning",
     "default::PendingDeprecationWarning",
     "default::ResourceWarning",
+    "error::starlette.exceptions.StarletteDeprecationWarning",
 ]
 markers = [
     "e2e: marks end-to-end tests that require an assembled control plane",
@@ -143,6 +144,7 @@ dev = [
     "luthien-cli",
     "pytest-httpx>=0.35.0",
     "pytest-xdist>=3.6.0",
+    "httpx2>=2.0.0",
 ]
 
 [tool.uv.sources]
