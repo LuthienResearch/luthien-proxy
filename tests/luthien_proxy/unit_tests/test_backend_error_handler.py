@@ -356,3 +356,56 @@ class TestRequestValidationErrorHandler:
         data = response.json()
         assert data["type"] == "error"
         assert data["error"]["type"] == "invalid_request_error"
+
+
+class TestValidationErrorEncoding:
+    """Errors raised inside validators (exceptions in ctx) still produce a 422 outside /v1."""
+
+    def test_value_error_from_a_validator_returns_422(self):
+        from pydantic import field_validator
+
+        from luthien_proxy.main import request_validation_error_handler
+
+        app = FastAPI()
+        app.add_exception_handler(RequestValidationError, request_validation_error_handler)
+
+        class Body(BaseModel):
+            size: int
+
+            @field_validator("size")
+            @classmethod
+            def _small(cls, value: int) -> int:
+                if value > 10:
+                    raise ValueError("size is too large")
+                return value
+
+        @app.post("/api/admin/thing")
+        async def thing(body: Body):
+            return {"ok": True}
+
+        response = TestClient(app).post("/api/admin/thing", json={"size": 11})
+
+        assert response.status_code == 422
+        assert "size is too large" in response.json()["detail"][0]["msg"]
+
+    def test_deeply_nested_input_in_a_validation_error_still_returns_422(self):
+        from luthien_proxy.main import request_validation_error_handler
+
+        app = FastAPI()
+        app.add_exception_handler(RequestValidationError, request_validation_error_handler)
+
+        class Body(BaseModel):
+            required: str
+            payload: list
+
+        @app.post("/api/admin/thing")
+        async def thing(body: Body):
+            return {"ok": True}
+
+        nested = "[" * 2000 + "]" * 2000
+        response = TestClient(app, raise_server_exceptions=False).post(
+            "/api/admin/thing", content='{"payload":' + nested + "}", headers={"content-type": "application/json"}
+        )
+
+        assert response.status_code == 422
+        assert response.json()["detail"][0]["loc"] == ["body", "required"]

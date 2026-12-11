@@ -357,7 +357,7 @@ async def set_policy(
             success=False,
             error="Validation error",
             troubleshooting=[f"{'.'.join(str(p) for p in err['loc'])}: {err['msg']}" for err in e.errors()],
-            validation_errors=[dict(err) for err in e.errors()],
+            validation_errors=[dict(err) for err in e.errors(include_context=False, include_input=False)],
         )
     except ValueError as e:
         logger.warning(f"Policy validation error: {repr(e)}")
