@@ -6,13 +6,16 @@ All endpoints require admin authentication.
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import AfterValidator
 
 from luthien_proxy.auth import verify_admin_token
 from luthien_proxy.dependencies import get_db_pool
 from luthien_proxy.settings import client_error_detail
+from luthien_proxy.utils.constants import SQL_BIGINT_MAX
 
 from .models import RequestLogDetailResponse, RequestLogListResponse
 from .service import get_transaction_logs, list_request_logs
@@ -25,18 +28,30 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/request-logs", tags=["request-logs"])
 
 
+def _convertible_to_utc(value: datetime) -> datetime:
+    if value.tzinfo is not None:
+        try:
+            value.astimezone(UTC)
+        except OverflowError:
+            raise ValueError("date is out of range once converted to UTC") from None
+    return value
+
+
+UtcConvertibleDatetime = Annotated[datetime, AfterValidator(_convertible_to_utc)]
+
+
 @router.get("", response_model=RequestLogListResponse)
 async def list_logs(
     limit: int = Query(default=50, ge=1, le=200),
-    offset: int = Query(default=0, ge=0),
+    offset: int = Query(default=0, ge=0, le=SQL_BIGINT_MAX),
     direction: str | None = Query(default=None, pattern="^(inbound|outbound)$"),
     endpoint: str | None = Query(default=None),
     session_id: str | None = Query(default=None),
     user_id: str | None = Query(default=None),
-    status: int | None = Query(default=None),
+    status: int | None = Query(default=None, ge=100, le=599),
     model: str | None = Query(default=None),
-    after: str | None = Query(default=None),
-    before: str | None = Query(default=None),
+    after: UtcConvertibleDatetime | None = Query(default=None),
+    before: UtcConvertibleDatetime | None = Query(default=None),
     search: str | None = Query(default=None),
     _: str = Depends(verify_admin_token),
     db_pool: db.DatabasePool | None = Depends(get_db_pool),

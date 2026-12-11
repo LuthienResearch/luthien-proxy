@@ -76,8 +76,8 @@ async def list_request_logs(
     user_id: str | None = None,
     status: int | None = None,
     model: str | None = None,
-    after: str | None = None,
-    before: str | None = None,
+    after: datetime | None = None,
+    before: datetime | None = None,
     search: str | None = None,
 ) -> RequestLogListResponse:
     """List request logs with optional filters.
@@ -92,8 +92,8 @@ async def list_request_logs(
         user_id: Filter by exact user_id (attribution from header / JWT sub).
         status: Filter by response status code.
         model: Filter by model name.
-        after: ISO datetime — only entries started at or after this time.
-        before: ISO datetime — only entries started before this time.
+        after: Only entries started at or after this time.
+        before: Only entries started before this time.
         search: Substring search in request/response body (uses JSONB cast).
 
     Returns:
@@ -123,9 +123,9 @@ async def list_request_logs(
     if model:
         _add("model = ?", model)
     if after:
-        _add("started_at >= ?", datetime.fromisoformat(after))
+        _add("started_at >= ?", after)
     if before:
-        _add("started_at < ?", datetime.fromisoformat(before))
+        _add("started_at < ?", before)
     if search:
         _add(
             "(request_body::text ILIKE '%' || ? || '%' OR response_body::text ILIKE '%' || ? || '%')",

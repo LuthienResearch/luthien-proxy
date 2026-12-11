@@ -22,6 +22,7 @@ from luthien_proxy.dependencies import get_admin_key, get_db_pool
 from luthien_proxy.utils.constants import (
     HISTORY_SESSIONS_DEFAULT_LIMIT,
     HISTORY_SESSIONS_MAX_LIMIT,
+    SQL_BIGINT_MAX,
 )
 from luthien_proxy.utils.db import DatabasePool
 
@@ -84,6 +85,7 @@ async def list_sessions(
     offset: int = Query(
         default=0,
         ge=0,
+        le=SQL_BIGINT_MAX,
         description="Number of sessions to skip for pagination",
     ),
     user_id: str | None = Query(
@@ -151,7 +153,7 @@ async def list_users(
     _: str = Depends(verify_admin_token),
     db_pool: DatabasePool = Depends(get_db_pool),
     limit: int = Query(default=500, ge=1, le=5000, description="Max users to return"),
-    offset: int = Query(default=0, ge=0, description="Users to skip for pagination"),
+    offset: int = Query(default=0, ge=0, le=SQL_BIGINT_MAX, description="Users to skip for pagination"),
 ) -> dict[str, object]:
     """List distinct user_ids seen across sessions, with any assigned labels.
 

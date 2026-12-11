@@ -400,6 +400,18 @@ class TestListRequestLogs:
         assert len(result.logs) == 1
 
     @pytest.mark.asyncio
+    async def test_list_request_logs_time_filters_are_bound_as_given(self) -> None:
+        mock_pool = self._make_mock_pool()
+        after, before = datetime(2026, 1, 1), datetime(2026, 2, 1)
+
+        await list_request_logs(mock_pool, after=after, before=before)
+
+        async with mock_pool.connection() as conn:
+            query, *params = conn.fetch.await_args.args
+        assert "started_at >= $1 AND started_at < $2" in query
+        assert params[:2] == [after, before]
+
+    @pytest.mark.asyncio
     async def test_list_request_logs_model_filter(self) -> None:
         """Model filter should be applied."""
         rows = [self._make_row(model="claude-3")]

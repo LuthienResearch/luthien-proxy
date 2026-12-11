@@ -8,9 +8,12 @@ These tests focus on the HTTP layer - ensuring routes properly:
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
 
+from luthien_proxy.auth import verify_admin_token
+from luthien_proxy.dependencies import get_db_pool
 from luthien_proxy.history.models import (
     ConversationMessage,
     ConversationTurn,
@@ -21,10 +24,14 @@ from luthien_proxy.history.models import (
     SessionSummary,
 )
 from luthien_proxy.history.routes import (
+    api_router,
     export_session,
     get_session,
     list_sessions,
 )
+from luthien_proxy.utils.constants import SQL_BIGINT_MAX
+from luthien_proxy.utils.db import DatabasePool
+from luthien_proxy.utils.migration_check import check_migrations
 
 AUTH_TOKEN = "test-admin-key"
 
@@ -401,3 +408,35 @@ class TestUserLabelRoutes:
             )
         result = await list_users(_=AUTH_TOKEN, db_pool=pool, limit=500, offset=0)
         assert result == {"users": ["bob"], "labels": {}}
+
+
+class TestListOffsetBounds:
+    """Offsets past what SQL integers hold are rejected; the largest one still queries cleanly."""
+
+    @pytest.fixture
+    async def client(self):
+        pool = DatabasePool("sqlite://:memory:")
+        await check_migrations(pool)
+        app = FastAPI()
+        app.include_router(api_router)
+        app.dependency_overrides[verify_admin_token] = lambda: AUTH_TOKEN
+        app.dependency_overrides[get_db_pool] = lambda: pool
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            yield client
+        await pool.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("path", ["/api/history/sessions", "/api/history/users"])
+    @pytest.mark.parametrize("offset", [str(SQL_BIGINT_MAX + 1), "99999999999999999999"])
+    async def test_offset_past_sql_integers_is_rejected(self, client, path, offset):
+        response = await client.get(path, params={"offset": offset})
+
+        assert response.status_code == 422
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("path", "key"), [("/api/history/sessions", "sessions"), ("/api/history/users", "users")])
+    async def test_largest_offset_returns_an_empty_page(self, client, path, key):
+        response = await client.get(path, params={"offset": str(SQL_BIGINT_MAX)})
+
+        assert response.status_code == 200
+        assert response.json()[key] == []
