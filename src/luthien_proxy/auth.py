@@ -26,7 +26,6 @@ Railway disables the bypass automatically at startup.
 
 from __future__ import annotations
 
-import secrets
 from urllib.parse import quote
 
 from fastapi import Depends, HTTPException, Request
@@ -36,6 +35,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from luthien_proxy.dependencies import get_admin_key
 from luthien_proxy.session import get_session_user
 from luthien_proxy.settings import get_settings
+from luthien_proxy.utils.secret_compare import matches_secret
 
 security = HTTPBearer(auto_error=False)
 
@@ -139,12 +139,12 @@ async def verify_admin_token(
         return session_token
 
     # Check Bearer token in Authorization header
-    if credentials and secrets.compare_digest(credentials.credentials, admin_key):
+    if credentials and matches_secret(credentials.credentials, admin_key):
         return credentials.credentials
 
     # Check x-api-key header
     x_api_key = request.headers.get("x-api-key")
-    if x_api_key and secrets.compare_digest(x_api_key, admin_key):
+    if x_api_key and matches_secret(x_api_key, admin_key):
         return x_api_key
 
     raise HTTPException(
@@ -179,11 +179,11 @@ def check_auth_or_redirect(request: Request, admin_key: str | None) -> RedirectR
     auth_header = request.headers.get("authorization", "")
     if auth_header.startswith("Bearer "):
         token = auth_header[7:]
-        if token and secrets.compare_digest(token, admin_key):
+        if token and matches_secret(token, admin_key):
             return None
 
     x_api_key = request.headers.get("x-api-key")
-    if x_api_key and secrets.compare_digest(x_api_key, admin_key):
+    if x_api_key and matches_secret(x_api_key, admin_key):
         return None
 
     next_url = quote(str(request.url.path), safe="")

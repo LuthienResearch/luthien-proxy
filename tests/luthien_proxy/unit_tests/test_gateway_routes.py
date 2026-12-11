@@ -620,6 +620,101 @@ class TestProxyPassthrough:
         mock_client.request.assert_not_called()
 
 
+class TestNonAsciiHeaders:
+    """Header values the HTTP client can't send are refused before auth, validation or forwarding."""
+
+    NON_ASCII = "caf\u00e9".encode("latin-1")
+
+    @pytest.fixture
+    def credential_manager(self):
+        credential_manager = MagicMock(spec=CredentialManager)
+        credential_manager.config = AuthConfig(
+            auth_mode=AuthMode.BOTH,
+            validate_credentials=True,
+            valid_cache_ttl_seconds=3600,
+            invalid_cache_ttl_seconds=300,
+        )
+        credential_manager.validate_credential = AsyncMock(return_value=True)
+        return credential_manager
+
+    @pytest.fixture
+    def mock_app(self, credential_manager):
+        from luthien_proxy.dependencies import Dependencies
+        from luthien_proxy.gateway_routes import router
+
+        app = FastAPI()
+        app.include_router(router)
+        deps = MagicMock(spec=Dependencies)
+        deps.api_key = "test-proxy-key"
+        deps.credential_manager = credential_manager
+        deps.anthropic_client = AnthropicClient(api_key="sk-ant-server-key")
+        deps.rate_limiter = None
+        app.state.dependencies = deps
+        return app
+
+    @pytest.mark.parametrize("auth_mode", [AuthMode.CLIENT_KEY, AuthMode.PASSTHROUGH, AuthMode.BOTH])
+    @pytest.mark.parametrize(
+        ("headers", "expected_status"),
+        [
+            ({"Authorization": b"Bearer " + NON_ASCII}, 401),
+            ({"x-api-key": NON_ASCII}, 401),
+            ({"Authorization": b"Bearer test-proxy-key", "x-api-key": NON_ASCII}, 401),
+            ({"Authorization": b"Bearer test-proxy-key", "x-anthropic-api-key": NON_ASCII}, 401),
+            ({"Authorization": b"Bearer test-proxy-key", "anthropic-beta": NON_ASCII}, 400),
+            ({"Authorization": b"Bearer test-proxy-key", "anthropic-version": NON_ASCII}, 400),
+            ({"Authorization": b"Bearer test-proxy-key", "content-type": b"application/json; x=" + NON_ASCII}, 400),
+        ],
+    )
+    @pytest.mark.parametrize(("method", "path"), [("POST", "/v1/messages"), ("GET", "/v1/models")])
+    def test_non_ascii_header_is_refused_before_anything_runs(
+        self, mock_app, credential_manager, auth_mode, headers, expected_status, method, path
+    ):
+        credential_manager.config = replace(credential_manager.config, auth_mode=auth_mode)
+
+        with (
+            patch("luthien_proxy.gateway_routes.process_anthropic_request") as process,
+            patch("luthien_proxy.gateway_routes._passthrough_client") as passthrough_client,
+        ):
+            passthrough_client.request = AsyncMock()
+            response = TestClient(mock_app, raise_server_exceptions=False).request(method, path, headers=headers)
+
+        assert response.status_code == expected_status
+        process.assert_not_called()
+        passthrough_client.request.assert_not_called()
+        credential_manager.validate_credential.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        ("raw_headers", "expected_status"),
+        [
+            ([("authorization", b"Bearer test-proxy-key"), ("authorization", b"Bearer " + NON_ASCII)], 401),
+            ([("x-api-key", b"user-key"), ("x-api-key", NON_ASCII)], 401),
+            ([("x-api-key", NON_ASCII), ("x-api-key", b"user-key")], 401),
+            (
+                [("authorization", b"Bearer test-proxy-key"), ("anthropic-beta", b"x"), ("anthropic-beta", NON_ASCII)],
+                400,
+            ),
+            (
+                [("authorization", b"Bearer test-proxy-key"), ("anthropic-beta", NON_ASCII), ("anthropic-beta", b"x")],
+                400,
+            ),
+        ],
+    )
+    @pytest.mark.parametrize(("method", "path"), [("POST", "/v1/messages"), ("GET", "/v1/models")])
+    def test_repeated_header_with_a_non_ascii_value_is_refused(
+        self, mock_app, raw_headers, expected_status, method, path
+    ):
+        with (
+            patch("luthien_proxy.gateway_routes.process_anthropic_request") as process,
+            patch("luthien_proxy.gateway_routes._passthrough_client") as passthrough_client,
+        ):
+            passthrough_client.request = AsyncMock()
+            response = TestClient(mock_app, raise_server_exceptions=False).request(method, path, headers=raw_headers)
+
+        assert response.status_code == expected_status
+        process.assert_not_called()
+        passthrough_client.request.assert_not_called()
+
+
 class TestIsPassthroughAllowed:
     @pytest.mark.parametrize(
         ("method", "path"),

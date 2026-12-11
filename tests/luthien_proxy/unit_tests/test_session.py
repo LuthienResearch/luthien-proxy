@@ -297,6 +297,11 @@ class TestLoginRedirectFlow:
         assert resp.status_code == 303
         assert resp.headers["location"] == "/"
 
+    def test_login_with_non_ascii_password_is_a_wrong_password(self, auth_client):
+        resp = auth_client.post("/auth/login", data={"password": "caf\u00e9"})
+        assert resp.status_code == 303
+        assert resp.headers["location"].startswith("/login?error=invalid")
+
     def test_login_page_preserves_next_in_form(self, auth_client):
         """GET /login?next=/diffs produces a form with next_url field."""
         resp = auth_client.get("/login?next=/diffs")

@@ -19,6 +19,7 @@ from fastapi import APIRouter, Depends, Form, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 from luthien_proxy.dependencies import get_admin_key
+from luthien_proxy.utils.secret_compare import matches_secret
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -150,7 +151,7 @@ async def login(
     # Validate next_url to prevent open redirect attacks
     safe_next_url = _validate_next_url(next_url)
 
-    if not secrets.compare_digest(password, admin_key):
+    if not matches_secret(password, admin_key):
         # Redirect back to login with error (URL-encode next_url for query param)
         return RedirectResponse(
             url=f"/login?error=invalid&next={quote(safe_next_url, safe='')}",
