@@ -2,6 +2,59 @@
 
 ## Unreleased | TBA
 
+## 4.0.2 | 2026-12-11
+
+### Fixes
+
+- **Admin list endpoints answer 422 instead of 500 for out-of-range query parameters**: `offset` on `/api/history/sessions`, `/api/history/users` and `/request-logs` is capped at the largest SQL integer, `status` on `/request-logs` must be 100-599, and its `after`/`before` must be dates (bad values used to crash the database query or the date parsing)
+- **On/off config settings reject values that aren't true or false**: the admin config API now answers 422 for a JSON number, object or list sent to a boolean setting instead of quietly storing `false` (or `true` for most numbers); `true`/`false` and the strings true/false/yes/no/1/0 still work
+- **Fresh local installs start again**: a `pip`/`uv pip` install without `uv.lock` (as `luthien onboard` does in local mode) crashed the gateway at startup
+  - `fastapi` is now a direct dependency; it used to come only through the `sentry-sdk[fastapi]` extra, which sentry-sdk 3.x no longer has
+  - `sentry-sdk` is held below 3.0, which removed `sentry_sdk.scrubber` that the gateway's Sentry setup uses
+- **`/v1/messages` answers 400 instead of 500 for JSON it can't forward**: `NaN`, `Infinity`, numbers too large for a float (e.g. `1e999`), integers longer than 4300 digits, lone surrogates (e.g. `"\ud800"`) and bodies that aren't valid UTF-8 now get `400 Invalid JSON in request body`
+  - Streaming requests with these values used to answer 200 with an error event and non-streaming ones 500; nothing was sent upstream in either case
+  - The warning log names the problem without echoing the request body
+- **SimpleLLM judge reviews thinking blocks**: `thinking` blocks are judged before they reach the client
+  - **behavior change for existing configs**: `judge_thinking` defaults to `true`, so a SimpleLLM policy that doesn't set it starts judging `thinking` blocks after the upgrade. That means one more judge call per thinking block, thinking that no longer streams live, and a turn that loses its tool calls when its thinking is removed. Set `judge_thinking: false` to keep the old behavior. The built-in presets already set it to false
+  - a passed block keeps its signature, and its text is shown to the judges of later blocks
+  - a block that doesn't pass is removed and recorded with a `policy.simple_llm.thinking_dropped` event and a marker in the response. The tool calls of that turn are blocked too, since the reasoning that led to them did not pass
+  - a reasoning block is never moved, because the API binds its signature to the content before it. With interleaved thinking, reasoning that upstream sent after a `tool_use` keeps its position among the tool calls. It is removed when it can't stay there: when no tool call follows it, when text or a marker goes before the tool calls, when an earlier reasoning block of the turn was dropped, or when a text or tool call before it was replaced or blocked
+  - the judge prompt explains what a thinking block is and that only reasoning which itself breaks the instructions should be replaced
+  - **latency**: each thinking block is held until it is complete and judged, so the first byte waits for a judge call. With `judge_thinking: false` thinking streams unjudged (reasoning that comes after a tool call still waits for the tool decisions, to keep its order). The presets set it to false because their rules are about visible text and tool calls (#827)
+- **Locally built Docker images report their commit instead of "unknown"**: when `luthien onboard --docker` falls back to building the images locally, it passes the commit it builds from
+- **Reject a non-string model with 400**: `/v1/messages` now answers 400 `invalid_request_error` when `model` isn't a non-empty string, instead of a 500 (or a streamed error event) for a list or object and forwarding numbers, booleans, null or an empty string upstream
+- **Non-ASCII credentials and headers no longer cause a 500**: A non-ASCII API key, bearer token, admin key or login password is now treated as a wrong credential (401/403/login error) instead of crashing the comparison, and `/v1` routes answer 400 for non-ASCII `anthropic-beta`, `anthropic-version` or `content-type` values they would otherwise fail to forward
+- **Recover SQLite after failed writes**: Roll back failed standalone writes and cancelled transactions so later requests keep recording history and cannot commit partial work. Reject auth-cache TTLs above the database integer limit.
+- **Validation errors from custom validators answer 422 again instead of 500**: outside `/v1`, a request rejected by a validator that raises `ValueError` (e.g. an inference provider `config` over 64 KiB) crashed while building the 422 body, and `POST /api/admin/policy/set` crashed instead of returning the policy's validation errors
+  - `policy/set` validation errors no longer echo the submitted config back, which also kept deeply nested configs from returning a 500
+- **Dependencies with known vulnerabilities upgraded**: `uv.lock` (used by the Docker images and CI) and the CLI's lock now resolve to versions with no known advisories
+  - Runtime: aiohttp 3.14.5, starlette 1.10.0 (with fastapi 0.165.0), python-multipart 0.0.34, cryptography 50.0.2, urllib3 2.8.0, anyio 4.16.0, idna 3.20, requests 2.34.2, protobuf 6.33.6, python-dotenv 1.2.4, opentelemetry 1.45.2
+  - Only releases published at least a week before locking were picked
+  - Lower bounds in `pyproject.toml` raised to fixed versions (aiohttp, cryptography, python-multipart, opentelemetry-api, fastapi) and `starlette` declared directly, so an install without the lock can't pick a vulnerable version
+  - Starlette 1.x ignores an invalid `Host` header and uses the server address instead
+
+### Chores & Docs
+
+- **Auto-tag workflows no longer use the shared uv cache**: `auto-tag-cli.yml` and `auto-tag-proxy.yml` turn off setup-uv's cache, so the jobs that hold the CI app token can't restore dependencies that an earlier, less trusted run put in the GitHub Actions cache
+- **The Claude workflow skips @claude mentions from outside the project**: `claude.yml` now only starts when whoever wrote the comment, review or issue is an owner, member or collaborator of the repository, so outsiders' mentions no longer start a job that holds the Claude token; the action's own write-access check still applies on top
+- **Published Docker images are built without the shared build cache**: in `docker-publish.yml`, builds that push images (main and release tags) no longer import layers from the GitHub Actions cache, so a cache entry written by an earlier, less trusted run can't end up in a published image
+  - Main builds still write the cache, so pull request builds (which don't push) stay fast; release tag builds don't touch it at all
+- **Migration safety check handles unusual file names**: modified or renamed migration files whose names contain spaces, non-ASCII or special characters are now reported instead of skipped
+  - Existing migrations that are deleted, replaced by a symlink or renamed out of `migrations/` are reported too; a file renamed into `migrations/` counts as a new migration
+  - File names are shown with anything outside letters, digits, `.`, `_`, `/`, `-` and space replaced by `?`, so a name can't break the bot comment or mention anyone
+  - The check fails if `git diff` fails instead of passing without looking
+- **Migration safety check runs again**: `.github/workflows/migration-check.yml` was invalid YAML, so the check never ran and PRs that changed existing migration files got no warning
+  - On fork PRs, where the workflow can't comment, it keeps the warning annotation and no longer fails the check
+  - Only the workflow's own earlier comment stops it from commenting again; a comment from anyone else with the same words no longer does
+- **Dev checks pin their Postgres service image**: `dev-checks.yaml` runs `postgres:16-alpine` by digest, so a moved or replaced tag can't change the database CI tests against
+  - Dependabot doesn't update image digests in workflow `services:`, so bump the digest by hand when moving to a newer Postgres image
+- **GitHub workflows pin every action to a commit**: each `uses:` now names the full commit SHA of the release it used before (version in a trailing comment for Dependabot), so a moved or replaced tag can't change what runs in CI
+  - Checkouts in workflows that don't push with git (dev checks, AGENTS parity, Docker publish, migration check, both release workflows) no longer leave the job token in `.git/config`
+- **Release workflow treats the tag name as plain text**: `release.yml` no longer pastes the tag name into its shell scripts, and it stops before doing anything unless the tag looks like `vX.Y.Z`
+- **Release workflows no longer use the shared uv cache**: `release.yml` and `release-cli.yml` turn off setup-uv's cache, so a release can't restore dependencies that an earlier, less trusted run put in the GitHub Actions cache
+- **Tests run Starlette's TestClient on httpx2**: `httpx2` added to the dev dependencies, as Starlette 1.x asks for its TestClient (using it with `httpx` is deprecated), and Starlette deprecation warnings now fail the test run
+- **Dev checks and the AGENTS.md parity check run with a read-only token**: `dev-checks.yaml` and `agents-parity.yml` now set `permissions: contents: read` instead of getting the repository's default token permissions, which can include write access
+
 ## 4.0.1 | 2026-12-07
 
 ### Features
