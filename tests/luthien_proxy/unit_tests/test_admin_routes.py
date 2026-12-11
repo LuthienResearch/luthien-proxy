@@ -1146,6 +1146,17 @@ class TestAuthConfigUpdateRequestValidation:
         assert req.valid_cache_ttl_seconds is None
         assert req.invalid_cache_ttl_seconds is None
 
+    @pytest.mark.parametrize("field", ["valid_cache_ttl_seconds", "invalid_cache_ttl_seconds"])
+    @pytest.mark.parametrize("value", [2**31, 2**64])
+    def test_rejects_ttl_outside_database_integer_range(self, field, value):
+        with pytest.raises(ValidationError):
+            AuthConfigUpdateRequest(**{field: value})
+
+    def test_accepts_maximum_database_ttl(self):
+        req = AuthConfigUpdateRequest(valid_cache_ttl_seconds=2**31 - 1, invalid_cache_ttl_seconds=2**31 - 1)
+        assert req.valid_cache_ttl_seconds == 2**31 - 1
+        assert req.invalid_cache_ttl_seconds == 2**31 - 1
+
 
 class TestGetAuthConfig:
     """Test get_auth_config route handler."""

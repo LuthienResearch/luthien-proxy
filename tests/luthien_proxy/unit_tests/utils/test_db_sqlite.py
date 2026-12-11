@@ -1,9 +1,14 @@
+import asyncio
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import AsyncMock
 
+import aiosqlite
 import pytest
 
 from luthien_proxy.utils.db_sqlite import (
+    SqliteConnection,
     _convert_arg,
     _translate_params,
     create_sqlite_pool,
@@ -399,6 +404,174 @@ class TestSqlitePool:
             next_midnight = datetime(2026, 8, 11, 0, 0, 0, tzinfo=timezone.utc)
             rows = await pool.fetch("SELECT id FROM request_logs WHERE started_at < $1", next_midnight)
             assert [row["id"] for row in rows] == [1]
+        finally:
+            await pool.close()
+
+
+class TestSqliteTransactionRecovery:
+    @pytest.fixture
+    async def pool(self):
+        pool = await create_sqlite_pool("sqlite://:memory:")
+        try:
+            await pool.execute("CREATE TABLE entries (id INTEGER PRIMARY KEY, value TEXT)")
+            await pool.execute("INSERT INTO entries VALUES (1, 'existing')")
+            yield pool
+        finally:
+            await pool.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "entry_id,value,error",
+        [
+            (1, "duplicate", sqlite3.IntegrityError),
+            (2**64, "overflow", OverflowError),
+            (2, "\ud800", UnicodeEncodeError),
+        ],
+    )
+    async def test_failed_write_does_not_break_next_transaction(self, pool, entry_id, value, error):
+        with pytest.raises(error):
+            await pool.execute("INSERT INTO entries VALUES ($1, $2)", entry_id, value)
+
+        async with pool.acquire() as conn, conn.transaction():
+            await conn.execute("INSERT INTO entries VALUES (3, 'recovered')")
+
+        rows = await pool.fetch("SELECT id FROM entries ORDER BY id")
+        assert [row["id"] for row in rows] == [1, 3]
+
+    @pytest.mark.asyncio
+    async def test_failed_commit_rolls_back_standalone_write(self, pool):
+        await pool.execute(
+            "CREATE TABLE children (parent_id INTEGER REFERENCES entries(id) DEFERRABLE INITIALLY DEFERRED)"
+        )
+
+        with pytest.raises(sqlite3.IntegrityError):
+            await pool.execute("INSERT INTO children VALUES (99)")
+
+        async with pool.acquire() as conn, conn.transaction():
+            await conn.execute("INSERT INTO children VALUES (1)")
+
+        rows = await pool.fetch("SELECT parent_id FROM children")
+        assert [row["parent_id"] for row in rows] == [1]
+
+    @pytest.mark.asyncio
+    async def test_failed_explicit_transaction_discards_all_writes(self, pool):
+        with pytest.raises(sqlite3.IntegrityError):
+            async with pool.acquire() as conn, conn.transaction():
+                await conn.execute("INSERT INTO entries VALUES (2, 'partial')")
+                await conn.execute("INSERT INTO entries VALUES (1, 'duplicate')")
+
+        async with pool.acquire() as conn, conn.transaction():
+            await conn.execute("INSERT INTO entries VALUES (3, 'recovered')")
+
+        rows = await pool.fetch("SELECT id FROM entries ORDER BY id")
+        assert [row["id"] for row in rows] == [1, 3]
+
+    @pytest.mark.asyncio
+    async def test_cancelled_transaction_does_not_commit_partial_writes_later(self, pool):
+        write_finished = asyncio.Event()
+        keep_transaction_open = asyncio.Event()
+
+        async def write_until_cancelled():
+            async with pool.acquire() as conn, conn.transaction():
+                await conn.execute("INSERT INTO entries VALUES (2, 'partial')")
+                write_finished.set()
+                await keep_transaction_open.wait()
+
+        task = asyncio.create_task(write_until_cancelled())
+        await write_finished.wait()
+        next_writer = asyncio.create_task(pool.execute("INSERT INTO entries VALUES (3, 'recovered')"))
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        await next_writer
+        rows = await pool.fetch("SELECT id FROM entries ORDER BY id")
+        assert [row["id"] for row in rows] == [1, 3]
+
+    @pytest.mark.asyncio
+    async def test_failed_begin_resets_transaction_state(self, monkeypatch):
+        async with aiosqlite.connect(":memory:") as raw:
+            conn = SqliteConnection(raw)
+            await conn.execute("CREATE TABLE entries (id INTEGER PRIMARY KEY)")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(raw, "execute", AsyncMock(side_effect=sqlite3.OperationalError("begin failed")))
+                with pytest.raises(sqlite3.OperationalError, match="begin failed"):
+                    async with conn.transaction():
+                        pytest.fail("Transaction body must not run when BEGIN fails")
+
+            await conn.execute("INSERT INTO entries VALUES (1)")
+            assert not raw.in_transaction
+            async with conn.transaction():
+                await conn.execute("INSERT INTO entries VALUES (2)")
+            assert await conn.fetchval("SELECT COUNT(*) FROM entries") == 2
+
+    @pytest.mark.asyncio
+    async def test_cancelled_begin_is_rolled_back(self, monkeypatch):
+        async with aiosqlite.connect(":memory:") as raw:
+            conn = SqliteConnection(raw)
+            original_execute = raw.execute
+
+            async def begin_then_cancel(*args):
+                await original_execute(*args)
+                raise asyncio.CancelledError
+
+            with monkeypatch.context() as patch:
+                patch.setattr(raw, "execute", begin_then_cancel)
+                with pytest.raises(asyncio.CancelledError):
+                    async with conn.transaction():
+                        pytest.fail("Transaction body must not run after cancellation")
+
+            assert not raw.in_transaction
+            async with conn.transaction():
+                await conn.execute("CREATE TABLE entries (id INTEGER PRIMARY KEY)")
+
+    @pytest.mark.asyncio
+    async def test_cancelled_standalone_commit_discards_write(self, monkeypatch):
+        async with aiosqlite.connect(":memory:") as raw:
+            conn = SqliteConnection(raw)
+            await conn.execute("CREATE TABLE entries (id INTEGER PRIMARY KEY)")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(raw, "commit", AsyncMock(side_effect=asyncio.CancelledError))
+                with pytest.raises(asyncio.CancelledError):
+                    await conn.execute("INSERT INTO entries VALUES (1)")
+
+            await conn.execute("INSERT INTO entries VALUES (2)")
+            rows = await conn.fetch("SELECT id FROM entries")
+            assert [row["id"] for row in rows] == [2]
+
+    @pytest.mark.asyncio
+    async def test_rejected_nested_transaction_does_not_end_outer_transaction(self, pool):
+        with pytest.raises(ValueError, match="abort outer transaction"):
+            async with pool.acquire() as conn, conn.transaction():
+                await conn.execute("INSERT INTO entries VALUES (2, 'partial')")
+                with pytest.raises(RuntimeError, match="Nested SQLite transactions"):
+                    async with conn.transaction():
+                        pytest.fail("Nested transaction body must not run")
+                await conn.execute("INSERT INTO entries VALUES (3, 'also partial')")
+                raise ValueError("abort outer transaction")
+
+        rows = await pool.fetch("SELECT id FROM entries")
+        assert [row["id"] for row in rows] == [1]
+
+    @pytest.mark.asyncio
+    async def test_write_lock_failure_does_not_break_next_transaction(self, tmp_path):
+        path = tmp_path / "locked.db"
+        pool = await create_sqlite_pool(f"sqlite:///{path}")
+        try:
+            await pool.execute("CREATE TABLE entries (id INTEGER PRIMARY KEY)")
+            await pool.execute("PRAGMA busy_timeout=1")
+            async with aiosqlite.connect(path) as blocker:
+                await blocker.execute("BEGIN IMMEDIATE")
+                with pytest.raises(sqlite3.OperationalError, match="locked"):
+                    await pool.execute("INSERT INTO entries VALUES (1)")
+                await blocker.rollback()
+
+            async with pool.acquire() as conn, conn.transaction():
+                await conn.execute("INSERT INTO entries VALUES (2)")
+            rows = await pool.fetch("SELECT id FROM entries")
+            assert [row["id"] for row in rows] == [2]
         finally:
             await pool.close()
 
