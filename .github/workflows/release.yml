@@ -16,6 +16,13 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
+      - name: Check tag format
+        run: |
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Release tags must look like vX.Y.Z"
+            exit 1
+          fi
+
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -27,10 +34,10 @@ jobs:
 
       - name: Extract changelog for this version
         id: changelog
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           # Extract the section between the version header and the next header
-          VERSION="${{ steps.version.outputs.version }}"
-
           # Extract notes for this specific version (matches "## 3.0.1 | ..." or "## v3.0.1 | ...")
           NOTES=$(awk -v ver="$VERSION" '
             /^## / {
@@ -43,7 +50,7 @@ jobs:
           ' CHANGELOG.md)
 
           if [ -z "$NOTES" ]; then
-            NOTES="Release ${{ github.ref_name }}"
+            NOTES="Release $GITHUB_REF_NAME"
           fi
 
           # Write to file to preserve newlines
@@ -61,7 +68,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "${{ github.ref_name }}" \
-            --title "${{ github.ref_name }}" \
+          gh release create "$GITHUB_REF_NAME" \
+            --title "$GITHUB_REF_NAME" \
             --notes-file /tmp/release_notes.md \
             dist/*
