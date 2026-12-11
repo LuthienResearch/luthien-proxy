@@ -26,29 +26,40 @@ jobs:
           REPO: ${{ github.repository }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          # Detect modified or renamed (not just added) migration files
-          MODIFIED_EXISTING=$(git diff --name-status "$BASE_SHA"...HEAD \
-            | grep '^[MR]' | awk '{print $NF}' | grep '^migrations/' || true)
+          # Detect changes to existing migration files (modified, type-changed, deleted or renamed away)
+          CHANGES_FILE=$(mktemp)
+          git diff --name-status -z "$BASE_SHA"...HEAD > "$CHANGES_FILE"
 
-          if [ -z "$MODIFIED_EXISTING" ]; then
+          MODIFIED_EXISTING=()
+          while IFS= read -r -d '' STATUS && IFS= read -r -d '' FILE_PATH; do
+            if [[ "$STATUS" == [RC]* ]]; then
+              IFS= read -r -d '' _
+            fi
+            if [[ "$STATUS" == [MTDR]* && "$FILE_PATH" == migrations/* ]]; then
+              MODIFIED_EXISTING+=("$(printf '%s' "$FILE_PATH" | LC_ALL=C tr -c 'A-Za-z0-9._/ -' '?')")
+            fi
+          done < "$CHANGES_FILE"
+
+          if [ "${#MODIFIED_EXISTING[@]}" -eq 0 ]; then
             echo "Only new migration files added — no issues."
             exit 0
           fi
 
-          echo "::warning::Existing migration files were modified: $MODIFIED_EXISTING"
+          echo "::warning::Existing migration files were modified: ${MODIFIED_EXISTING[*]}"
 
           # Avoid duplicate comments
           EXISTING=$(gh pr view "$PR_NUMBER" --repo "$REPO" --json comments \
-            --jq '[.comments[] | select(.body | contains("Migration safety warning"))] | length')
+            --jq '[.comments[] | select(.author.login == "github-actions" and (.body | contains("Migration safety warning")))] | length')
 
           if [ "$EXISTING" -eq 0 ]; then
-            FILE_LIST=$(echo "$MODIFIED_EXISTING" | sed 's/^/- `/' | sed 's/$/`/')
+            FILE_LIST=$(printf -- "- \`%s\`\n" "${MODIFIED_EXISTING[@]}")
             BODY="**Migration safety warning** — This PR modifies existing migration files:
 
-$FILE_LIST
+          $FILE_LIST
 
-Applied migrations are tracked by content hash. Modifying them will break deployments unless a hash fixup is added to \`docker/run-migrations.sh\`.
+          Applied migrations are tracked by content hash. Modifying them will break deployments unless a hash fixup is added to \`docker/run-migrations.sh\`.
 
-If the change is comment-only or formatting, add a fixup entry. If the schema changed, create a new migration file instead."
-            gh pr comment "$PR_NUMBER" --repo "$REPO" --body "$BODY"
+          If the change is comment-only or formatting, add a fixup entry. If the schema changed, create a new migration file instead."
+            gh pr comment "$PR_NUMBER" --repo "$REPO" --body "$BODY" \
+              || echo "::warning::Could not post the migration safety comment (fork PRs get a read-only token)."
           fi
