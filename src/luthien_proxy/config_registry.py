@@ -366,8 +366,7 @@ def coerce_value(meta: ConfigFieldMeta, raw: Any, *, from_db: bool = False) -> A
                 return True
             if lower in ("false", "0", "no"):
                 return False
-            raise ValueError(f"Invalid boolean value for '{meta.name}': {raw!r} (expected true/false/yes/no/1/0)")
-        return bool(raw)
+        raise ValueError(f"Invalid boolean value for '{meta.name}': {raw!r} (expected true/false/yes/no/1/0)")
     if meta.field_type is int:
         return int(raw)
     if meta.field_type is float:
