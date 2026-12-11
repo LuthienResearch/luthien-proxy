@@ -656,6 +656,10 @@ async def process_anthropic_request(
         return response
 
 
+def _reject_values_json_cannot_carry(body: object) -> None:
+    json.dumps(body, ensure_ascii=False, allow_nan=False).encode("utf-8")
+
+
 async def _process_request(
     request: Request,
     call_id: str,
@@ -684,10 +688,11 @@ async def _process_request(
 
         try:
             body = await request.json()
-        except json.JSONDecodeError as e:
+            _reject_values_json_cannot_carry(body)
+        except ValueError as e:
             # Client sent invalid JSON — not a proxy defect (LUTHIEN-7/9); the
             # 400 below is the actionable response to the client.
-            logger.warning(f"[{call_id}] Malformed JSON in Anthropic request: {repr(e)}")
+            logger.warning(f"[{call_id}] Malformed JSON in Anthropic request: {type(e).__name__}: {e}")
             raise HTTPException(status_code=400, detail="Invalid JSON in request body")
         headers = {k.lower(): v for k, v in request.headers.items()}
 
