@@ -87,5 +87,5 @@ jobs:
           build-args: |
             BUILD_COMMIT=${{ github.sha }}
             BUILD_VERSION=${{ steps.strip-v.outputs.version || '' }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: ${{ github.event_name == 'pull_request' && 'type=gha' || '' }}
+          cache-to: ${{ !startsWith(github.ref, 'refs/tags/') && 'type=gha,mode=max' || '' }}
