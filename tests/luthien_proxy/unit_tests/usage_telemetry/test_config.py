@@ -19,6 +19,7 @@ class TestResolveConfig:
             return_value={
                 "enabled": False,
                 "deployment_id": uuid.uuid4(),
+                "updated_by": None,
             }
         )
 
@@ -34,6 +35,7 @@ class TestResolveConfig:
             return_value={
                 "enabled": True,
                 "deployment_id": uuid.uuid4(),
+                "updated_by": None,
             }
         )
 
@@ -49,6 +51,7 @@ class TestResolveConfig:
             return_value={
                 "enabled": False,
                 "deployment_id": uuid.uuid4(),
+                "updated_by": None,
             }
         )
 
@@ -65,6 +68,7 @@ class TestResolveConfig:
             return_value={
                 "enabled": None,
                 "deployment_id": uuid.uuid4(),
+                "updated_by": None,
             }
         )
 
@@ -81,6 +85,7 @@ class TestResolveConfig:
             return_value={
                 "enabled": None,
                 "deployment_id": dep_id,
+                "updated_by": None,
             }
         )
 
@@ -92,3 +97,22 @@ class TestResolveConfig:
         config = await resolve_telemetry_config(db_pool=None, env_value=None)
         assert config.enabled is True
         assert config.deployment_id  # non-empty string
+
+    @pytest.mark.asyncio
+    async def test_db_read_failure_counts_as_disabled(self):
+        """A stored opt-out must not be ignored just because the DB can't be read right now."""
+        db_pool = MagicMock()
+        db_pool.get_pool = AsyncMock(side_effect=ConnectionError("database is down"))
+
+        config = await resolve_telemetry_config(db_pool=db_pool, env_value=None)
+
+        assert config.enabled is False
+
+    @pytest.mark.asyncio
+    async def test_env_value_still_wins_when_db_read_fails(self):
+        db_pool = MagicMock()
+        db_pool.get_pool = AsyncMock(side_effect=ConnectionError("database is down"))
+
+        config = await resolve_telemetry_config(db_pool=db_pool, env_value=True)
+
+        assert config.enabled is True

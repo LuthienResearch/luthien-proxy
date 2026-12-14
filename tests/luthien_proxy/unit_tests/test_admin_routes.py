@@ -43,6 +43,7 @@ from luthien_proxy.admin.routes import (
     update_auth_config,
     update_telemetry_config,
 )
+from luthien_proxy.config_registry import ConfigOverriddenError, ConfigSource, ResolvedValue
 from luthien_proxy.credential_manager import AuthConfig, AuthMode, CachedCredential, CredentialManager
 from luthien_proxy.credentials import CredentialError, CredentialType
 from luthien_proxy.dependencies import require_credential_manager
@@ -1330,19 +1331,26 @@ class TestConfigToResponse:
         assert result.updated_by == "admin"
 
 
+def _telemetry_registry(source: ConfigSource, value: bool | None = None) -> MagicMock:
+    registry = MagicMock()
+    registry.get_resolved.return_value = ResolvedValue(value=value, source=source)
+    registry.set_db_value = AsyncMock()
+    return registry
+
+
 class TestGetTelemetryConfig:
     """Test get_telemetry_config route handler."""
 
     @pytest.mark.asyncio
     @patch("luthien_proxy.admin.routes.resolve_telemetry_config")
-    @patch("luthien_proxy.admin.routes.get_settings")
-    async def test_returns_config(self, mock_settings, mock_resolve):
+    async def test_returns_config(self, mock_resolve):
         from luthien_proxy.usage_telemetry.config import TelemetryConfig
 
-        mock_settings.return_value = MagicMock(usage_telemetry=None)
         mock_resolve.return_value = TelemetryConfig(enabled=True, deployment_id="test-uuid", user_configured=True)
 
-        result = await get_telemetry_config(_=AUTH_TOKEN, db_pool=MagicMock())
+        result = await get_telemetry_config(
+            _=AUTH_TOKEN, db_pool=MagicMock(), registry=_telemetry_registry(ConfigSource.DEFAULT)
+        )
 
         assert result.enabled is True
         assert result.deployment_id == "test-uuid"
@@ -1350,59 +1358,108 @@ class TestGetTelemetryConfig:
         assert result.user_configured is True
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("source", [ConfigSource.ENV, ConfigSource.CLI])
+    @patch("luthien_proxy.admin.routes.resolve_telemetry_config")
+    async def test_env_override_flag(self, mock_resolve, source):
+        from luthien_proxy.usage_telemetry.config import TelemetryConfig
+
+        mock_resolve.return_value = TelemetryConfig(enabled=False, deployment_id="test-uuid")
+
+        result = await get_telemetry_config(
+            _=AUTH_TOKEN, db_pool=MagicMock(), registry=_telemetry_registry(source, False)
+        )
+
+        assert result.env_override is True
+        assert result.enabled is False
+
+    @pytest.mark.asyncio
     @patch("luthien_proxy.admin.routes.resolve_telemetry_config")
     @patch("luthien_proxy.admin.routes.get_settings")
-    async def test_env_override_flag(self, mock_settings, mock_resolve):
+    async def test_dashboard_value_is_not_an_env_override(self, mock_settings, mock_resolve):
+        """A value set on the config dashboard lives in the DB, even though the registry copies it into settings."""
         from luthien_proxy.usage_telemetry.config import TelemetryConfig
 
         mock_settings.return_value = MagicMock(usage_telemetry=False)
         mock_resolve.return_value = TelemetryConfig(enabled=False, deployment_id="test-uuid")
 
-        result = await get_telemetry_config(_=AUTH_TOKEN, db_pool=MagicMock())
+        result = await get_telemetry_config(
+            _=AUTH_TOKEN, db_pool=MagicMock(), registry=_telemetry_registry(ConfigSource.DB, False)
+        )
 
-        assert result.env_override is True
-        assert result.enabled is False
+        assert result.env_override is False
 
 
 class TestUpdateTelemetryConfig:
     """Test update_telemetry_config route handler."""
 
     @pytest.mark.asyncio
-    @patch("luthien_proxy.admin.routes.get_settings")
-    async def test_updates_db(self, mock_settings):
-        mock_settings.return_value = MagicMock(usage_telemetry=None)
+    async def test_updates_both_stores(self):
+        """The dashboard value and the telemetry_config row are both written, so they agree."""
         mock_pool = MagicMock()
         mock_conn = AsyncMock()
         mock_pool.get_pool = AsyncMock(return_value=mock_conn)
+        registry = _telemetry_registry(ConfigSource.DEFAULT)
 
         body = TelemetryConfigUpdateRequest(enabled=False)
-        result = await update_telemetry_config(body=body, _=AUTH_TOKEN, db_pool=mock_pool)
+        result = await update_telemetry_config(body=body, _=AUTH_TOKEN, db_pool=mock_pool, registry=registry)
 
         assert result["success"] is True
         assert result["enabled"] is False
+        registry.set_db_value.assert_awaited_once_with("usage_telemetry", False, updated_by="admin-api")
         mock_conn.execute.assert_called_once()
+        assert mock_conn.execute.call_args[0][1] is False
 
     @pytest.mark.asyncio
-    @patch("luthien_proxy.admin.routes.get_settings")
-    async def test_rejects_when_env_override_set(self, mock_settings):
-        mock_settings.return_value = MagicMock(usage_telemetry=True)
+    async def test_overwrites_a_dashboard_value(self):
+        """A value set on the dashboard (DB source) is not a reason to refuse."""
+        mock_pool = MagicMock()
+        mock_pool.get_pool = AsyncMock(return_value=AsyncMock())
+        registry = _telemetry_registry(ConfigSource.DB, True)
+
+        body = TelemetryConfigUpdateRequest(enabled=False)
+        result = await update_telemetry_config(body=body, _=AUTH_TOKEN, db_pool=mock_pool, registry=registry)
+
+        assert result["enabled"] is False
+        registry.set_db_value.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("source", [ConfigSource.ENV, ConfigSource.CLI])
+    async def test_rejects_when_env_override_set(self, source):
+        registry = _telemetry_registry(source, True)
 
         body = TelemetryConfigUpdateRequest(enabled=False)
         with pytest.raises(HTTPException) as exc_info:
-            await update_telemetry_config(body=body, _=AUTH_TOKEN, db_pool=MagicMock())
+            await update_telemetry_config(body=body, _=AUTH_TOKEN, db_pool=MagicMock(), registry=registry)
 
         assert exc_info.value.status_code == 409
+        registry.set_db_value.assert_not_called()
 
     @pytest.mark.asyncio
-    @patch("luthien_proxy.admin.routes.get_settings")
-    async def test_rejects_when_no_db(self, mock_settings):
-        mock_settings.return_value = MagicMock(usage_telemetry=None)
+    async def test_rejects_when_registry_refuses_the_write(self):
+        """An override that appears between the check and the write still answers 409, nothing else written."""
+        mock_pool = MagicMock()
+        mock_conn = AsyncMock()
+        mock_pool.get_pool = AsyncMock(return_value=mock_conn)
+        registry = _telemetry_registry(ConfigSource.DEFAULT)
+        registry.set_db_value.side_effect = ConfigOverriddenError("usage_telemetry", ConfigSource.ENV)
+
+        body = TelemetryConfigUpdateRequest(enabled=False)
+        with pytest.raises(HTTPException) as exc_info:
+            await update_telemetry_config(body=body, _=AUTH_TOKEN, db_pool=mock_pool, registry=registry)
+
+        assert exc_info.value.status_code == 409
+        mock_conn.execute.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_rejects_when_no_db(self):
+        registry = _telemetry_registry(ConfigSource.DEFAULT)
 
         body = TelemetryConfigUpdateRequest(enabled=True)
         with pytest.raises(HTTPException) as exc_info:
-            await update_telemetry_config(body=body, _=AUTH_TOKEN, db_pool=None)
+            await update_telemetry_config(body=body, _=AUTH_TOKEN, db_pool=None, registry=registry)
 
         assert exc_info.value.status_code == 503
+        registry.set_db_value.assert_not_called()
 
 
 class TestPutServerCredential:

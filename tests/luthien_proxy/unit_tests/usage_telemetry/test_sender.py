@@ -44,7 +44,7 @@ class TestTelemetrySender:
         mock_client.__aexit__ = AsyncMock(return_value=None)
 
         sender = TelemetrySender(
-            config=config,
+            resolve_config=AsyncMock(return_value=config),
             collector=collector,
             endpoint="https://test.example.com/v1/events",
             interval_seconds=300,
@@ -72,7 +72,7 @@ class TestTelemetrySender:
         mock_client.__aexit__ = AsyncMock(return_value=None)
 
         sender = TelemetrySender(
-            config=config,
+            resolve_config=AsyncMock(return_value=config),
             collector=collector,
             endpoint="https://test.example.com/v1/events",
             interval_seconds=300,
@@ -88,7 +88,7 @@ class TestTelemetrySender:
         collector = UsageCollector()  # no data recorded
 
         sender = TelemetrySender(
-            config=config,
+            resolve_config=AsyncMock(return_value=config),
             collector=collector,
             endpoint="https://test.example.com/v1/events",
             interval_seconds=300,
@@ -117,7 +117,7 @@ class TestTelemetrySender:
         mock_client.__aexit__ = AsyncMock(return_value=None)
 
         sender = TelemetrySender(
-            config=config,
+            resolve_config=AsyncMock(return_value=config),
             collector=collector,
             endpoint="https://test.example.com/v1/events",
             interval_seconds=300,
@@ -132,3 +132,112 @@ class TestTelemetrySender:
         assert posted_data["metrics"]["requests_completed"] == 1
         assert posted_data["metrics"]["input_tokens"] == 500
         assert posted_data["metrics"]["output_tokens"] == 200
+
+
+def _ok_client() -> AsyncMock:
+    response = MagicMock()
+    response.status_code = 200
+    client = AsyncMock()
+    client.post = AsyncMock(return_value=response)
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=None)
+    return client
+
+
+class TestRuntimeOptOut:
+    """The sender re-reads the enabled setting before every send."""
+
+    @pytest.mark.asyncio
+    async def test_disabled_does_not_send(self):
+        collector = UsageCollector()
+        collector.record_accepted()
+        sender = TelemetrySender(
+            resolve_config=AsyncMock(return_value=TelemetryConfig(enabled=False, deployment_id="dep")),
+            collector=collector,
+            endpoint="https://test.example.com/v1/events",
+        )
+
+        with patch("luthien_proxy.usage_telemetry.sender.httpx.AsyncClient") as mock_cls:
+            await sender.send_once()
+
+        mock_cls.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_usage_from_a_disabled_interval_is_never_sent_later(self):
+        """Counters are drained while disabled, so turning telemetry back on sends only new usage."""
+        collector = UsageCollector()
+        resolve_config = AsyncMock(return_value=TelemetryConfig(enabled=False, deployment_id="dep"))
+        sender = TelemetrySender(resolve_config=resolve_config, collector=collector, endpoint="https://t.example/v1")
+        client = _ok_client()
+
+        with patch("luthien_proxy.usage_telemetry.sender.httpx.AsyncClient", return_value=client):
+            collector.record_accepted()
+            collector.record_tokens(input_tokens=900, output_tokens=900)
+            await sender.send_once()
+            resolve_config.return_value = TelemetryConfig(enabled=True, deployment_id="dep")
+            collector.record_accepted()
+            await sender.send_once()
+
+        client.post.assert_called_once()
+        metrics = client.post.call_args[1]["json"]["metrics"]
+        assert metrics["requests_accepted"] == 1
+        assert metrics["input_tokens"] == 0
+
+    @pytest.mark.asyncio
+    async def test_turning_off_between_sends_stops_the_next_send(self):
+        collector = UsageCollector()
+        resolve_config = AsyncMock(return_value=TelemetryConfig(enabled=True, deployment_id="dep"))
+        sender = TelemetrySender(resolve_config=resolve_config, collector=collector, endpoint="https://t.example/v1")
+        client = _ok_client()
+
+        with patch("luthien_proxy.usage_telemetry.sender.httpx.AsyncClient", return_value=client):
+            collector.record_accepted()
+            await sender.send_once()
+            resolve_config.return_value = TelemetryConfig(enabled=False, deployment_id="dep")
+            collector.record_accepted()
+            await sender.send_once()
+
+        client.post.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_payload_uses_the_current_deployment_id(self):
+        collector = UsageCollector()
+        collector.record_accepted()
+        sender = TelemetrySender(
+            resolve_config=AsyncMock(return_value=TelemetryConfig(enabled=True, deployment_id="current-id")),
+            collector=collector,
+            endpoint="https://t.example/v1",
+        )
+        client = _ok_client()
+
+        with patch("luthien_proxy.usage_telemetry.sender.httpx.AsyncClient", return_value=client):
+            await sender.send_once()
+
+        assert client.post.call_args[1]["json"]["deployment_id"] == "current-id"
+
+    @pytest.mark.asyncio
+    async def test_empty_interval_does_not_read_the_setting(self):
+        resolve_config = AsyncMock(return_value=TelemetryConfig(enabled=True, deployment_id="dep"))
+        sender = TelemetrySender(
+            resolve_config=resolve_config, collector=UsageCollector(), endpoint="https://t.example/v1"
+        )
+
+        await sender.send_once()
+
+        resolve_config.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_shutdown_flush_respects_opt_out(self):
+        collector = UsageCollector()
+        sender = TelemetrySender(
+            resolve_config=AsyncMock(return_value=TelemetryConfig(enabled=False, deployment_id="dep")),
+            collector=collector,
+            endpoint="https://t.example/v1",
+        )
+        sender.start()
+        collector.record_accepted()
+
+        with patch("luthien_proxy.usage_telemetry.sender.httpx.AsyncClient") as mock_cls:
+            await sender.stop()
+
+        mock_cls.assert_not_called()

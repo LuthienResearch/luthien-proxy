@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field, ValidationError, field_validator
 from luthien_proxy.admin.policy_discovery import discover_policies, validate_policy_config
 from luthien_proxy.auth import verify_admin_token
 from luthien_proxy.config import _import_policy_class
-from luthien_proxy.config_registry import ConfigOverriddenError, ConfigRegistry
+from luthien_proxy.config_registry import ConfigOverriddenError, ConfigRegistry, ConfigSource
 from luthien_proxy.credential_manager import AuthConfig, AuthMode, CredentialManager
 from luthien_proxy.credentials import Credential, CredentialError, CredentialType
 from luthien_proxy.dependencies import (
@@ -1246,18 +1246,23 @@ class TelemetryConfigUpdateRequest(BaseModel):
     enabled: bool
 
 
+def _usage_telemetry_set_outside_db(registry: ConfigRegistry) -> bool:
+    """True when USAGE_TELEMETRY comes from an env var or CLI flag, which DB writes can't override."""
+    return registry.get_resolved("usage_telemetry").source in (ConfigSource.CLI, ConfigSource.ENV)
+
+
 @router.get("/telemetry")
 async def get_telemetry_config(
     _: str = Depends(verify_admin_token),
     db_pool: db.DatabasePool | None = Depends(get_db_pool),
+    registry: ConfigRegistry = Depends(require_config_registry),
 ):
     """Get current telemetry configuration."""
-    settings = get_settings()
-    config = await resolve_telemetry_config(db_pool=db_pool, env_value=settings.usage_telemetry)
+    config = await resolve_telemetry_config(db_pool=db_pool, env_value=get_settings().usage_telemetry)
     return TelemetryConfigResponse(
         enabled=config.enabled,
         deployment_id=config.deployment_id,
-        env_override=settings.usage_telemetry is not None,
+        env_override=_usage_telemetry_set_outside_db(registry),
         user_configured=config.user_configured,
     )
 
@@ -1267,16 +1272,26 @@ async def update_telemetry_config(
     body: TelemetryConfigUpdateRequest,
     _: str = Depends(verify_admin_token),
     db_pool: db.DatabasePool | None = Depends(get_db_pool),
+    registry: ConfigRegistry = Depends(require_config_registry),
 ):
-    """Update telemetry enabled state (stored in DB)."""
-    settings = get_settings()
-    if settings.usage_telemetry is not None:
+    """Update telemetry enabled state.
+
+    Writes both the `usage_telemetry` config value (shown on the config
+    dashboard) and the telemetry_config row, so the two never disagree and
+    the latest write wins. The running sender picks it up before its next send.
+    """
+    if _usage_telemetry_set_outside_db(registry):
         raise HTTPException(
             status_code=409,
             detail="USAGE_TELEMETRY env var is set — DB config cannot override it",
         )
     if db_pool is None:
         raise HTTPException(status_code=503, detail="Database not available")
+
+    try:
+        await registry.set_db_value("usage_telemetry", body.enabled, updated_by="admin-api")
+    except ConfigOverriddenError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     pool = await db_pool.get_pool()
     await pool.execute(
