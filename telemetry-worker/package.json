@@ -9,7 +9,7 @@
     "test:watch": "vitest"
   },
   "devDependencies": {
-    "@cloudflare/vitest-pool-workers": "^0.8",
+    "@cloudflare/vitest-pool-workers": "^0.23",
     "@cloudflare/workers-types": "^4",
     "typescript": "^5",
     "vitest": "^3",
