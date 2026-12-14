@@ -188,38 +188,38 @@ class ClaudeCodeProvider(InferenceProvider):
                 extra={"inference_provider_name": self.name},
             )
 
-        args = [self._claude_binary, "-p", "--bare", "--output-format", "json"]
-        if resolved_model is not None:
-            args.extend(["--model", resolved_model])
-        if system_prompt is not None:
-            args.extend(["--system-prompt", system_prompt])
-        if serialized_schema is not None:
-            args.extend(["--json-schema", serialized_schema])
-        args.append(prompt)
-
         scratch_dir = tempfile.mkdtemp(prefix="luthien-claude-")
-        env = _build_child_env(self._credential.value, scratch_dir)
-
-        logger.debug(
-            "inference.claude_code.spawn",
-            extra={
-                "inference_provider_name": self.name,
-                "inference_backend_type": self.backend_type,
-                "inference_model": resolved_model,
-                "inference_structured": schema is not None,
-                # Redact by name, not index. The argv redactor surfaces a stable
-                # set of flag names (never prompt content, never schema body,
-                # never the model's system prompt) so a reorder can't leak.
-                "argv_flags": _redact_argv_for_log(args),
-            },
-        )
-
         # _run_subprocess guarantees the child process has fully exited
         # (wait() returned) before it returns or re-raises, so the
         # scratch-dir rmtree below is always safe to run.
         try:
+            args = [self._claude_binary, "-p", "--bare", "--output-format", "json"]
+            if resolved_model is not None:
+                args.extend(["--model", resolved_model])
+            if system_prompt is not None:
+                args.extend(["--system-prompt-file", _write_system_prompt_file(scratch_dir, system_prompt)])
+            if serialized_schema is not None:
+                args.extend(["--json-schema", serialized_schema])
+
+            env = _build_child_env(self._credential.value, scratch_dir)
+
+            logger.debug(
+                "inference.claude_code.spawn",
+                extra={
+                    "inference_provider_name": self.name,
+                    "inference_backend_type": self.backend_type,
+                    "inference_model": resolved_model,
+                    "inference_structured": schema is not None,
+                    # Redact by name, not index. The argv redactor surfaces a stable
+                    # set of flag names (never schema body, never the system
+                    # prompt file path) so a reorder can't leak.
+                    "argv_flags": _redact_argv_for_log(args),
+                },
+            )
+
             stdout_bytes, stderr_bytes, returncode = await _run_subprocess(
                 args,
+                stdin_bytes=prompt.encode("utf-8", errors="replace"),
                 env=env,
                 timeout_seconds=self._timeout_seconds,
                 provider_name=self.name,
@@ -334,11 +334,16 @@ class ClaudeCodeProvider(InferenceProvider):
 async def _run_subprocess(
     args: list[str],
     *,
+    stdin_bytes: bytes,
     env: dict[str, str],
     timeout_seconds: float,
     provider_name: str,
 ) -> tuple[bytes, bytes, int]:
-    """Spawn the claude CLI, wait with a timeout, return (stdout, stderr, rc).
+    """Spawn the claude CLI, feed it `stdin_bytes`, wait with a timeout, return (stdout, stderr, rc).
+
+    The prompt travels on stdin rather than argv: Linux caps a single argv
+    string at 128 KiB (`MAX_ARG_STRLEN`), and judge prompts carry tool-call
+    arguments and model output of any size.
 
     Invariant: this function never returns (whether normally or via
     exception) until `proc.wait()` has resolved for the child. That means
@@ -363,6 +368,7 @@ async def _run_subprocess(
         proc = await asyncio.create_subprocess_exec(
             *args,
             env=env,
+            stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -376,7 +382,7 @@ async def _run_subprocess(
 
     try:
         stdout_bytes, stderr_bytes = await asyncio.wait_for(
-            proc.communicate(),
+            proc.communicate(input=stdin_bytes),
             timeout=timeout_seconds,
         )
     except asyncio.TimeoutError as exc:
@@ -501,6 +507,19 @@ async def _terminate_and_wait(proc: asyncio.subprocess.Process) -> None:
     await proc.wait()
 
 
+def _write_system_prompt_file(scratch_dir: str, system_prompt: str) -> str:
+    """Write the system prompt into the scratch dir and return the file path.
+
+    Passed via `--system-prompt-file` so a large operator-configured system
+    prompt can't overflow the per-argument argv limit either. The scratch dir
+    is created by `mkdtemp` (owner-only) and removed after the child exits.
+    """
+    path = os.path.join(scratch_dir, "system-prompt.txt")
+    with open(path, "w", encoding="utf-8", errors="replace") as system_prompt_file:
+        system_prompt_file.write(system_prompt)
+    return path
+
+
 def _build_child_env(api_key: str, scratch_dir: str) -> dict[str, str]:
     """Minimal env for the claude subprocess.
 
@@ -547,11 +566,11 @@ _LOGGABLE_FLAG_NAMES: frozenset[str] = frozenset(
 )
 
 # Flags whose presence we log as a bool (true/false) without the value, because
-# the value is sensitive (schema body = caller code, system prompt = caller
-# code, positional prompt = user content).
+# the value is sensitive (schema body = caller code) or not useful (system
+# prompt file = per-call scratch path).
 _PRESENCE_ONLY_FLAGS: frozenset[str] = frozenset(
     {
-        "--system-prompt",
+        "--system-prompt-file",
         "--json-schema",
     }
 )
@@ -568,9 +587,8 @@ def _redact_argv_for_log(args: list[str]) -> dict[str, object]:
     Rules:
     - Known-safe flag names (`-p`, `--bare`, etc.): include both the flag
       and its immediately-following value (e.g. `--model claude-sonnet-4-6`).
-    - Presence-only flags (`--system-prompt`, `--json-schema`): log as a
-      bool `"<flag>_present": True/False`, never the value.
-    - The positional prompt (last arg): never logged from here.
+    - Presence-only flags (`--system-prompt-file`, `--json-schema`): log as
+      a bool `"<flag>_present": True/False`, never the value.
     - Anything else: dropped.
     """
     summary: dict[str, object] = {
@@ -607,7 +625,8 @@ def _render_prompt(
 ) -> tuple[str, str | None]:
     """Flatten messages + optional system into (prompt, system_prompt).
 
-    The CLI only accepts one positional prompt and one `--system-prompt`.
+    The CLI only accepts one prompt (sent on stdin) and one system prompt
+    (sent via `--system-prompt-file`).
     We concatenate non-system messages into a labeled block:
 
         User: hi
