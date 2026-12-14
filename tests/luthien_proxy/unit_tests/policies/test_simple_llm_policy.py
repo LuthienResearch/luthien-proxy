@@ -41,6 +41,7 @@ from luthien_proxy.policies.simple_llm_policy import (
     JUDGE_ERROR_BLOCKED_MESSAGE,
     JUDGE_UNAVAILABLE_WARNING,
     SimpleLLMPolicy,
+    _SimpleLLMAnthropicState,
 )
 from luthien_proxy.policies.simple_llm_utils import (
     JudgeAction,
@@ -1290,6 +1291,64 @@ class TestConcurrentToolJudgingWithBail:
             await policy.on_anthropic_stream_event(cast(MessageStreamEvent, message_delta("tool_use")), ctx)
 
         assert completed == 1, f"Only the blocking judge should complete; got {completed}"
+
+
+class TestStreamingCleanupHook:
+    """`on_anthropic_streaming_policy_complete` cancels tool judges nobody will collect."""
+
+    @pytest.mark.asyncio
+    async def test_cancels_pending_tool_judges_when_stream_ends_early(self):
+        """Stream torn down after tool block_stops, before message_delta: judges are cancelled."""
+        import asyncio
+
+        policy = _make_policy(on_error="block")
+        ctx = _make_context()
+        started = 0
+        cancelled = 0
+
+        async def slow_judge(_descriptor, _prev, _ctx):
+            nonlocal started, cancelled
+            started += 1
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                cancelled += 1
+                raise
+            return JudgeAction(action="pass")
+
+        with patch.object(policy, "_judge_block", new_callable=AsyncMock) as mock_judge:
+            mock_judge.side_effect = slow_judge
+            for idx in (0, 1, 2):
+                await policy.on_anthropic_stream_event(cast(MessageStreamEvent, tool_start(idx)), ctx)
+                await policy.on_anthropic_stream_event(cast(MessageStreamEvent, tool_delta("{}", idx)), ctx)
+                await policy.on_anthropic_stream_event(cast(MessageStreamEvent, block_stop(idx)), ctx)
+            await asyncio.sleep(0)
+
+            await policy.on_anthropic_streaming_policy_complete(ctx)
+            await asyncio.sleep(0)
+
+        assert started == 3
+        assert cancelled == 3
+
+    @pytest.mark.asyncio
+    async def test_after_completed_stream_is_harmless(self):
+        """After message_delta collected every judge, the hook only drops state."""
+        policy = _make_policy(on_error="block")
+        ctx = _make_context()
+
+        with patch.object(policy, "_judge_block", new_callable=AsyncMock) as mock_judge:
+            mock_judge.return_value = JudgeAction(action="pass")
+            for event in [tool_start(0), tool_delta("{}", 0), block_stop(0), message_delta("tool_use")]:
+                await policy.on_anthropic_stream_event(cast(MessageStreamEvent, event), ctx)
+
+        await policy.on_anthropic_streaming_policy_complete(ctx)
+
+        assert ctx.pop_request_state(policy, _SimpleLLMAnthropicState) is None
+
+    @pytest.mark.asyncio
+    async def test_without_request_state_is_a_no_op(self):
+        """A stream that never reached the policy's event hook has nothing to clean."""
+        await _make_policy().on_anthropic_streaming_policy_complete(_make_context())
 
 
 class TestToolUseTrailingNonStreaming:

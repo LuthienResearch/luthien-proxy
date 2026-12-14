@@ -2374,6 +2374,226 @@ class TestRunPolicyHooks:
         assert emissions[0]["content"][0]["text"] == "GOODBYE WORLD"
 
 
+def _streaming_request() -> AnthropicRequest:
+    return {
+        "model": DEFAULT_TEST_MODEL,
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 10,
+        "stream": True,
+    }
+
+
+def _message_start() -> RawMessageStartEvent:
+    return RawMessageStartEvent(
+        type="message_start",
+        message={
+            "id": "msg_cleanup",
+            "type": "message",
+            "role": "assistant",
+            "content": [],
+            "model": DEFAULT_TEST_MODEL,
+            "stop_reason": None,
+            "stop_sequence": None,
+            "usage": {"input_tokens": 1, "output_tokens": 0},
+        },
+    )
+
+
+class _CleanupRecordingPolicy(AnthropicHookPolicy):
+    """Passthrough policy that counts streaming cleanup hook calls."""
+
+    def __init__(self, cleanup_error: Exception | None = None) -> None:
+        self.cleanup_calls = 0
+        self._cleanup_error = cleanup_error
+
+    async def on_anthropic_streaming_policy_complete(self, context: PolicyContext) -> None:
+        self.cleanup_calls += 1
+        if self._cleanup_error is not None:
+            raise self._cleanup_error
+
+
+class _EndlessStreamIO(_StubIO):
+    """Streams the given events, then waits forever like a stalled upstream."""
+
+    async def stream(self, request: AnthropicRequest | None = None):
+        for event in self._stream_events:
+            yield event
+        await asyncio.Event().wait()
+
+
+class _FailingStreamIO(_StubIO):
+    """Streams the given events, then fails like a dropped upstream connection."""
+
+    async def stream(self, request: AnthropicRequest | None = None):
+        for event in self._stream_events:
+            yield event
+        raise ConnectionError("upstream connection dropped")
+
+
+class TestStreamingCleanupHook:
+    """`_run_policy_hooks` calls `on_anthropic_streaming_policy_complete` however a stream ends."""
+
+    @pytest.mark.asyncio
+    async def test_runs_after_completed_stream(self):
+        """Normal end of stream: hook runs once."""
+        policy = _CleanupRecordingPolicy()
+        io = _StubIO(request=_streaming_request(), stream_events=[_message_start()])
+
+        emissions = [emission async for emission in _run_policy_hooks(policy, io, make_policy_context())]
+
+        assert len(emissions) == 1
+        assert policy.cleanup_calls == 1
+
+    @pytest.mark.asyncio
+    async def test_runs_when_consumer_closes_the_stream(self):
+        """Client disconnect closes the generator mid-stream: hook runs once."""
+        policy = _CleanupRecordingPolicy()
+        io = _EndlessStreamIO(request=_streaming_request(), stream_events=[_message_start()])
+        emissions = _run_policy_hooks(policy, io, make_policy_context())
+
+        await emissions.__anext__()
+        await emissions.aclose()
+
+        assert policy.cleanup_calls == 1
+
+    @pytest.mark.asyncio
+    async def test_runs_when_consumer_is_cancelled(self):
+        """The consuming task is cancelled while waiting on upstream: hook runs once."""
+        policy = _CleanupRecordingPolicy()
+        io = _EndlessStreamIO(request=_streaming_request(), stream_events=[_message_start()])
+        first_emission = asyncio.Event()
+
+        async def consume() -> None:
+            async for _ in _run_policy_hooks(policy, io, make_policy_context()):
+                first_emission.set()
+
+        task = asyncio.create_task(consume())
+        await first_emission.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert policy.cleanup_calls == 1
+
+    @pytest.mark.asyncio
+    async def test_runs_when_upstream_fails(self):
+        """Upstream error mid-stream: hook runs once and the error still propagates."""
+        policy = _CleanupRecordingPolicy()
+        io = _FailingStreamIO(request=_streaming_request(), stream_events=[_message_start()])
+
+        with pytest.raises(ConnectionError, match="upstream connection dropped"):
+            async for _ in _run_policy_hooks(policy, io, make_policy_context()):
+                pass
+
+        assert policy.cleanup_calls == 1
+
+    @pytest.mark.asyncio
+    async def test_failing_hook_is_logged_and_stream_completes(self, caplog):
+        """A hook error is logged; the stream's own outcome is unchanged."""
+        policy = _CleanupRecordingPolicy(cleanup_error=RuntimeError("cleanup broke"))
+        io = _StubIO(request=_streaming_request(), stream_events=[_message_start()])
+
+        with caplog.at_level(logging.ERROR, logger="luthien_proxy.pipeline.anthropic_processor"):
+            emissions = [emission async for emission in _run_policy_hooks(policy, io, make_policy_context())]
+
+        assert len(emissions) == 1
+        assert "Streaming policy cleanup hook failed" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_failing_hook_does_not_replace_upstream_error(self):
+        """When both upstream and the hook fail, the upstream error is what propagates."""
+        policy = _CleanupRecordingPolicy(cleanup_error=RuntimeError("cleanup broke"))
+        io = _FailingStreamIO(request=_streaming_request(), stream_events=[_message_start()])
+
+        with pytest.raises(ConnectionError):
+            async for _ in _run_policy_hooks(policy, io, make_policy_context()):
+                pass
+
+    @pytest.mark.asyncio
+    async def test_not_called_for_non_streaming(self):
+        """The streaming cleanup hook belongs to streaming requests only."""
+        policy = _CleanupRecordingPolicy()
+        response: AnthropicResponse = {
+            "id": "msg_test",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "text", "text": "hello"}],
+            "model": DEFAULT_TEST_MODEL,
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        }
+        io = _StubIO(request={**_streaming_request(), "stream": False}, response=response)
+
+        async for _ in _run_policy_hooks(policy, io, make_policy_context()):
+            pass
+
+        assert policy.cleanup_calls == 0
+
+    @pytest.mark.asyncio
+    async def test_disconnect_cancels_simple_llm_judges_in_a_chain(self):
+        """Starlette-style disconnect (anyio cancel scope) cancels the pending judges of a chained SimpleLLM.
+
+        anyio re-delivers the cancellation at every await during cleanup, so
+        the cancel must not depend on an await succeeding.
+        """
+        import anyio
+        from tests.luthien_proxy.unit_tests.policies.anthropic_event_builders import (
+            block_stop,
+            message_delta,
+            tool_delta,
+            tool_start,
+        )
+
+        from luthien_proxy.policies.simple_llm_policy import SimpleLLMPolicy
+        from luthien_proxy.policies.simple_llm_utils import JudgeAction, SimpleLLMJudgeConfig
+
+        config = SimpleLLMJudgeConfig(instructions="x", on_error="block", inference_provider="user_credentials")
+        first, second = SimpleLLMPolicy(config), SimpleLLMPolicy(config)
+        slow_judges_started = 0
+        slow_judges_cancelled = 0
+        both_slow_judges_started = asyncio.Event()
+
+        async def passing_judge(_descriptor, _prev, _ctx):
+            return JudgeAction(action="pass")
+
+        async def slow_judge(_descriptor, _prev, _ctx):
+            nonlocal slow_judges_started, slow_judges_cancelled
+            slow_judges_started += 1
+            if slow_judges_started == 2:
+                both_slow_judges_started.set()
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                slow_judges_cancelled += 1
+                raise
+            return JudgeAction(action="pass")
+
+        events = [_message_start()]
+        for idx in (0, 1):
+            events += [tool_start(idx), tool_delta("{}", idx), block_stop(idx)]
+        events.append(message_delta("tool_use"))
+        io = _EndlessStreamIO(request=_streaming_request(), stream_events=events)
+        chain = MultiSerialPolicy.from_instances([first, second])
+
+        async def consume() -> None:
+            async for _ in _run_policy_hooks(chain, io, make_policy_context()):
+                pass
+
+        with (
+            patch.object(first, "_judge_block", new=AsyncMock(side_effect=passing_judge)),
+            patch.object(second, "_judge_block", new=AsyncMock(side_effect=slow_judge)),
+        ):
+            async with anyio.create_task_group() as task_group:
+                task_group.start_soon(consume)
+                await both_slow_judges_started.wait()
+                task_group.cancel_scope.cancel()
+            await asyncio.sleep(0)
+
+        assert slow_judges_started == 2
+        assert slow_judges_cancelled == 2
+
+
 class TestAnthropicPolicyIOBuffering:
     """Tests for _AnthropicPolicyIO raw event buffering behaviour."""
 
