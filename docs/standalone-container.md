@@ -46,7 +46,7 @@ Two volume mount points keep data across container restarts and rebuilds:
 | Path | Contents |
 |---|---|
 | `/var/lib/postgresql/data` | PostgreSQL data directory |
-| `/data` | Redis AOF + RDB snapshots |
+| `/data` | Redis AOF + RDB snapshots (owned by the container's `redis` user, mode 700) |
 
 Mount named volumes (recommended) or bind mounts to these paths:
 
@@ -77,7 +77,7 @@ docker run \
 The standalone container is designed for **convenience** — quick demos, local testing, and simple deployments. For production use, be aware of:
 
 - **Set `POSTGRES_PASSWORD`**: The default password (`luthien_dev_password`) is for local development only. Always set a strong password via the `POSTGRES_PASSWORD` env var.
-- **Root process**: The entry script runs as root. For production deployments with proper user isolation, use the multi-container `docker-compose.yaml` setup instead.
+- **Root process**: The entry script runs as root to set up PostgreSQL and the volumes; the gateway runs as the unprivileged `luthien` user, Redis as `redis` and PostgreSQL as `postgres`. For production deployments with stronger isolation, use the multi-container `docker-compose.yaml` setup instead.
 - **Single point of failure**: All services share one container. If the container goes down, everything goes down together.
 
 ## Using an `.env` File

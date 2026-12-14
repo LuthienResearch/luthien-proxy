@@ -51,4 +51,4 @@ fi
 export GATEWAY_PORT="${GATEWAY_PORT:-$PORT}"
 
 # Start the gateway (--no-dev: don't install dev deps, which fail without .git)
-exec uv run --no-dev python -m luthien_proxy.main
+exec uv run --frozen --no-dev --no-sync python -m luthien_proxy.main
