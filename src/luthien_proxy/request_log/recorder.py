@@ -16,6 +16,7 @@ import asyncio
 import json
 import logging
 import time
+import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -77,19 +78,20 @@ async def _insert_log_row(
         await conn.execute(  # type: ignore[union-attr]
             """
             INSERT INTO request_logs (
-                transaction_id, session_id, user_id, direction,
+                id, transaction_id, session_id, user_id, direction,
                 http_method, url, request_headers, request_body,
                 response_status, response_headers, response_body,
                 started_at, completed_at, duration_ms,
                 model, is_streaming, endpoint, error
             ) VALUES (
-                $1, $2, $3, $4,
-                $5, $6, $7::jsonb, $8::jsonb,
-                $9, $10::jsonb, $11::jsonb,
-                to_timestamp($12), to_timestamp($13), $14,
-                $15, $16, $17, $18
+                $1, $2, $3, $4, $5,
+                $6, $7, $8::jsonb, $9::jsonb,
+                $10, $11::jsonb, $12::jsonb,
+                to_timestamp($13), to_timestamp($14), $15,
+                $16, $17, $18, $19
             )
             """,
+            str(uuid.uuid4()),
             pending.transaction_id,
             pending.session_id,
             pending.user_id,

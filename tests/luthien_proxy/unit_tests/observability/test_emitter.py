@@ -517,3 +517,56 @@ class TestSpanEventAttributes:
             "tags": ("a", None, "b"),
             "gaps": (None, None),
         }
+
+
+class TestEventIdsOnSqlite:
+    """Events written on SQLite get an id, so the search index row can be removed with the event."""
+
+    @pytest.fixture
+    async def sqlite_pool(self):
+        from luthien_proxy.utils.db import DatabasePool
+        from luthien_proxy.utils.migration_check import check_migrations
+
+        pool = DatabasePool("sqlite://:memory:")
+        await check_migrations(pool)
+        try:
+            yield pool
+        finally:
+            await pool.close()
+
+    async def _write_request(self, pool, call_id: str, text: str) -> None:
+        payload = {
+            "session_id": f"session-{call_id}",
+            "final_request": {"messages": [{"role": "user", "content": text}]},
+        }
+        await EventEmitter(db_pool=pool, stdout_enabled=False)._write_db(
+            call_id, "transaction.request_recorded", payload, datetime.now(UTC)
+        )
+
+    @pytest.mark.asyncio
+    async def test_event_gets_a_uuid_and_its_search_row_points_at_it(self, sqlite_pool):
+        import uuid
+
+        await self._write_request(sqlite_pool, "c1", "findable words")
+
+        async with sqlite_pool.connection() as conn:
+            event_id = await conn.fetchval("SELECT id FROM conversation_events")
+            search_event_id = await conn.fetchval("SELECT event_id FROM conversation_events_fts")
+        assert uuid.UUID(str(event_id))
+        assert search_event_id == event_id
+
+    @pytest.mark.asyncio
+    async def test_deleting_the_conversation_removes_its_text_from_search(self, sqlite_pool):
+        await self._write_request(sqlite_pool, "gone", "deletedsecret words")
+        await self._write_request(sqlite_pool, "kept", "keptsecret words")
+
+        async with sqlite_pool.connection() as conn:
+            await conn.execute("DELETE FROM conversation_calls WHERE call_id = $1", "gone")
+            deleted_hits = await conn.fetch(
+                "SELECT session_id FROM conversation_events_fts WHERE conversation_events_fts MATCH 'deletedsecret'"
+            )
+            kept_hits = await conn.fetch(
+                "SELECT session_id FROM conversation_events_fts WHERE conversation_events_fts MATCH 'keptsecret'"
+            )
+        assert deleted_hits == []
+        assert [row["session_id"] for row in kept_hits] == ["session-kept"]

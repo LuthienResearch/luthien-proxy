@@ -14,6 +14,7 @@ import json
 import logging
 import sqlite3
 import sys
+import uuid
 from datetime import UTC, datetime
 from typing import Any, Protocol, cast
 
@@ -292,9 +293,10 @@ class EventEmitter:
                     payload = cast(dict[str, Any], sanitize_for_jsonb(data))
                     await conn.execute(
                         """
-                        INSERT INTO conversation_events (call_id, event_type, payload, created_at, session_id)
-                        VALUES ($1, $2, $3, $4, $5)
+                        INSERT INTO conversation_events (id, call_id, event_type, payload, created_at, session_id)
+                        VALUES ($1, $2, $3, $4, $5, $6)
                         """,
+                        str(uuid.uuid4()),
                         transaction_id,
                         event_type,
                         json.dumps(payload),
