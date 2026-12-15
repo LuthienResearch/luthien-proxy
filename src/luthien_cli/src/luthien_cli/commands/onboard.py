@@ -17,7 +17,7 @@ from rich.console import Console
 from rich.panel import Panel
 
 from luthien_cli.commands.up import wait_for_healthy
-from luthien_cli.config import DEFAULT_CONFIG_PATH, load_config, save_config
+from luthien_cli.config import DEFAULT_CONFIG_PATH, load_config_or_start_fresh, save_config
 from luthien_cli.local_process import find_docker_ports, find_free_port, start_gateway, stop_gateway
 from luthien_cli.repo import ensure_gateway_venv, ensure_repo, ensure_repo_clone, resolve_proxy_ref
 
@@ -536,8 +536,6 @@ def onboard(use_docker: bool, proxy_ref: str | None, yes: bool):
     if proxy_ref:
         proxy_ref = resolve_proxy_ref(proxy_ref)
 
-    config = load_config(DEFAULT_CONFIG_PATH)
-
     mode_label = "Docker (PostgreSQL + Redis)" if use_docker else "local (SQLite, no Docker required)"
     console.print(
         Panel(
@@ -561,6 +559,7 @@ def onboard(use_docker: bool, proxy_ref: str | None, yes: bool):
             console.print("\n[dim]Cancelled.[/dim]")
             return
 
+    config = load_config_or_start_fresh(console, yes, DEFAULT_CONFIG_PATH)
     admin_key = _generate_key("admin")
 
     # Sentry is off by default.  Users can enable it post-install by setting

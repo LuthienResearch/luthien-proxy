@@ -451,6 +451,22 @@ class TestCheckoutProxyRef:
         assert result is False
 
 
+class TestHackathonBrokenConfig:
+    def test_declining_to_move_a_broken_config_stops_before_cloning(self, tmp_path):
+        config_path = tmp_path / "config.toml"
+        broken = '[gateway]\nadmin_key = "unterminated\n'
+        config_path.write_text(broken)
+        with (
+            patch("luthien_cli.commands.hackathon.DEFAULT_CONFIG_PATH", config_path),
+            patch("luthien_cli.commands.hackathon._clone_repo") as clone_repo,
+        ):
+            result = CliRunner().invoke(hackathon, ["--path", str(tmp_path / "clone")], input="y\nn\n")
+
+        assert result.exit_code == 1
+        clone_repo.assert_not_called()
+        assert config_path.read_text() == broken
+
+
 class TestHackathonProxyRef:
     """Tests for --proxy-ref on hackathon command."""
 
