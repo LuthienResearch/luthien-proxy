@@ -1,5 +1,6 @@
 """Unit tests for credential manager."""
 
+import asyncio
 import json
 import time
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -12,6 +13,7 @@ from luthien_proxy.credential_manager import (
     CredentialManager,
     hash_credential,
 )
+from luthien_proxy.utils.credential_cache import InProcessCredentialCache
 
 
 class TestHashCredential:
@@ -192,6 +194,86 @@ class TestValidateCredential:
             result = await manager.validate_credential("sk-ant-api03-abc123", is_bearer=False)
             assert result is False
             mock_redis.setex.assert_not_called()
+
+
+class TestValidateCredentialCoalescing:
+    """Concurrent checks of the same new credential share one count_tokens call."""
+
+    @staticmethod
+    def _slow_count_tokens(result: bool | None, calls: list[tuple[str, bool]], release: asyncio.Event):
+        async def count_tokens(credential: str, *, is_bearer: bool) -> bool | None:
+            calls.append((credential, is_bearer))
+            await release.wait()
+            return result
+
+        return count_tokens
+
+    @pytest.mark.asyncio
+    async def test_concurrent_checks_of_one_key_make_one_call(self):
+        manager = CredentialManager(db_pool=None, cache=InProcessCredentialCache())
+        calls: list[tuple[str, bool]] = []
+        release = asyncio.Event()
+
+        with patch.object(manager, "_call_count_tokens", self._slow_count_tokens(False, calls, release)):
+            checks = [asyncio.create_task(manager.validate_credential("new-key", is_bearer=False)) for _ in range(50)]
+            await asyncio.sleep(0)
+            release.set()
+            results = await asyncio.gather(*checks)
+
+        assert results == [False] * 50
+        assert calls == [("new-key", False)]
+
+    @pytest.mark.asyncio
+    async def test_bearer_and_api_key_checks_are_not_shared(self):
+        """The same value can validate differently as a bearer token and as an API key, so the two never share a result."""
+        manager = CredentialManager(db_pool=None, cache=InProcessCredentialCache())
+        calls: list[bool] = []
+        release = asyncio.Event()
+
+        async def valid_only_as_bearer(credential: str, *, is_bearer: bool) -> bool:
+            calls.append(is_bearer)
+            await release.wait()
+            return is_bearer
+
+        with patch.object(manager, "_call_count_tokens", valid_only_as_bearer):
+            as_bearer = asyncio.create_task(manager.validate_credential("same-value", is_bearer=True))
+            as_api_key = asyncio.create_task(manager.validate_credential("same-value", is_bearer=False))
+            await asyncio.sleep(0)
+            release.set()
+
+            assert await as_bearer is True
+            assert await as_api_key is False
+        assert sorted(calls) == [False, True]
+
+    @pytest.mark.asyncio
+    async def test_cancelled_caller_does_not_cancel_the_shared_check(self):
+        manager = CredentialManager(db_pool=None, cache=InProcessCredentialCache())
+        calls: list[tuple[str, bool]] = []
+        release = asyncio.Event()
+
+        with patch.object(manager, "_call_count_tokens", self._slow_count_tokens(True, calls, release)):
+            first = asyncio.create_task(manager.validate_credential("new-key", is_bearer=False))
+            second = asyncio.create_task(manager.validate_credential("new-key", is_bearer=False))
+            await asyncio.sleep(0)
+            first.cancel()
+            release.set()
+
+            assert await second is True
+        assert calls == [("new-key", False)]
+
+    @pytest.mark.asyncio
+    async def test_a_later_check_after_an_inconclusive_one_calls_again(self):
+        """Inconclusive results aren't cached, and a finished check isn't reused."""
+        manager = CredentialManager(db_pool=None, cache=InProcessCredentialCache())
+        calls: list[tuple[str, bool]] = []
+        release = asyncio.Event()
+        release.set()
+
+        with patch.object(manager, "_call_count_tokens", self._slow_count_tokens(None, calls, release)):
+            await manager.validate_credential("new-key", is_bearer=False)
+            await manager.validate_credential("new-key", is_bearer=False)
+
+        assert len(calls) == 2
 
 
 class TestCallCountTokens:

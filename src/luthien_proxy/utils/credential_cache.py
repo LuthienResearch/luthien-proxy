@@ -42,31 +42,47 @@ class CredentialCacheProtocol(Protocol):
         ...
 
 
+DEFAULT_MAX_ENTRIES = 10_000
+
+
 class InProcessCredentialCache:
     """In-process TTL cache for single-process local mode.
 
-    Stores entries as (value, expiry_timestamp). Expired entries are
-    cleaned up lazily on read and during scan.
+    Stores entries as (value, expiry_timestamp) in least-recently-used order.
+    Expired entries are cleaned up lazily on read and during scan. Every
+    unknown credential a caller presents adds an entry, so the size is capped:
+    when full, expired entries go first, then the least recently used.
     """
 
-    def __init__(self) -> None:
-        """Initialize empty cache."""
+    def __init__(self, max_entries: int = DEFAULT_MAX_ENTRIES) -> None:
+        """Initialize empty cache holding at most ``max_entries`` keys."""
         self._data: dict[str, tuple[str, float]] = {}
+        self._max_entries = max_entries
 
     async def get(self, key: str) -> str | None:
         """Get a cached value by key, returning None if expired or missing."""
-        entry = self._data.get(key)
+        entry = self._data.pop(key, None)
         if entry is None:
             return None
         value, expires_at = entry
         if time.monotonic() >= expires_at:
-            del self._data[key]
             return None
+        self._data[key] = entry
         return value
 
     async def setex(self, key: str, ttl: int, value: str) -> None:
         """Set a key with TTL in seconds."""
+        self._data.pop(key, None)
+        if len(self._data) >= self._max_entries:
+            self._make_room()
         self._data[key] = (value, time.monotonic() + ttl)
+
+    def _make_room(self) -> None:
+        now = time.monotonic()
+        for key in [key for key, (_, expires_at) in self._data.items() if now >= expires_at]:
+            del self._data[key]
+        while len(self._data) >= self._max_entries:
+            del self._data[next(iter(self._data))]
 
     async def delete(self, key: str) -> bool:
         """Delete a key, returning True if it existed."""
