@@ -36,6 +36,7 @@ from luthien_proxy.inference.registry import (
     MAX_CONFIG_JSON_BYTES,
     InferenceProviderRegistry,
     InferenceRegistryError,
+    InvalidProviderConfigError,
     ProviderRecord,
     UnknownBackendTypeError,
 )
@@ -1187,7 +1188,7 @@ async def put_inference_provider(
     )
     try:
         await registry.put(record)
-    except UnknownBackendTypeError as exc:
+    except (UnknownBackendTypeError, InvalidProviderConfigError) as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except InferenceRegistryError as exc:
         logger.error("Inference provider put failed: %r", exc)

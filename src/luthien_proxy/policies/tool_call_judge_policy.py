@@ -30,13 +30,14 @@ import logging
 from typing import TYPE_CHECKING, TypedDict
 
 from anthropic.lib.streaming import MessageStreamEvent
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from luthien_proxy.credentials import (
     InferenceProviderRef,
     parse_provider_ref_with_fallback,
 )
 from luthien_proxy.inference.dispatch import resolve_inference_provider
+from luthien_proxy.policies.message_template import check_message_template
 from luthien_proxy.policies.tool_call_judge_utils import (
     JudgeConfig,
     JudgeResult,
@@ -120,6 +121,16 @@ class ToolCallJudgeConfig(BaseModel):
     )
 
     model_config = {"frozen": True}
+
+    @field_validator("blocked_message_template")
+    @classmethod
+    def _check_blocked_message_template(cls, template: str | None) -> str | None:
+        if template is None:
+            return None
+        return check_message_template(
+            template,
+            {"tool_name": "Bash", "tool_arguments": "{}", "probability": 0.5, "explanation": "example"},
+        )
 
 
 class ToolCallJudgePolicy(BasePolicy, AnthropicHookPolicy):
