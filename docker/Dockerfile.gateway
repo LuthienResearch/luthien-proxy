@@ -34,6 +34,7 @@ ENV SETUPTOOLS_SCM_PRETEND_VERSION="${BUILD_VERSION:-0.0.0+${BUILD_COMMIT}}"
 COPY migrations/ ./migrations/
 COPY docker/run-migrations.sh ./docker/
 COPY docker/start-gateway.sh ./docker/
+COPY docker/with_pg_env.py ./docker/
 RUN chmod +x ./docker/run-migrations.sh ./docker/start-gateway.sh
 
 # Install dependencies (includes building local package)
