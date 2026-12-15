@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 import os
 from datetime import datetime
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse, PlainTextResponse
@@ -217,6 +218,16 @@ async def get_session(
         raise HTTPException(status_code=404, detail="Session not found.") from None
 
 
+def _attachment_disposition(session_id: str, extension: str) -> str:
+    """Content-Disposition for an export: an ASCII filename, plus an RFC 5987 filename* when the id has other letters."""
+    unicode_name = "conversation_" + "".join(c if c.isalnum() or c in "-_" else "_" for c in session_id)
+    ascii_name = "".join(c if c.isascii() else "_" for c in unicode_name)
+    disposition = f'attachment; filename="{ascii_name}.{extension}"'
+    if unicode_name != ascii_name:
+        disposition += f"; filename*=UTF-8''{quote(f'{unicode_name}.{extension}', safe='')}"
+    return disposition
+
+
 @api_router.get("/sessions/{session_id}/export")
 async def export_session(
     session_id: str,
@@ -236,13 +247,10 @@ async def export_session(
 
     markdown = export_session_markdown(session)
 
-    # Sanitize session_id for filename
-    safe_id = "".join(c if c.isalnum() or c in "-_" else "_" for c in session_id)
-
     return PlainTextResponse(
         content=markdown,
         media_type="text/markdown",
-        headers={"Content-Disposition": f'attachment; filename="conversation_{safe_id}.md"'},
+        headers={"Content-Disposition": _attachment_disposition(session_id, "md")},
     )
 
 
@@ -264,12 +272,10 @@ async def export_session_jsonl_endpoint(
 
     jsonl = export_session_jsonl(session)
 
-    safe_id = "".join(c if c.isalnum() or c in "-_" else "_" for c in session_id)
-
     return PlainTextResponse(
         content=jsonl,
         media_type="application/x-ndjson",
-        headers={"Content-Disposition": f'attachment; filename="conversation_{safe_id}.jsonl"'},
+        headers={"Content-Disposition": _attachment_disposition(session_id, "jsonl")},
     )
 
 
