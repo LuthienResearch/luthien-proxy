@@ -5,12 +5,14 @@ from __future__ import annotations
 import argparse
 import asyncio
 import enum
+import ipaddress
 import logging
 import os
 import secrets
 from collections.abc import MutableMapping, Sequence
 from contextlib import asynccontextmanager
 from typing import Any
+from urllib.parse import urlsplit
 
 import uvicorn
 from fastapi import FastAPI, Request
@@ -782,6 +784,33 @@ def auto_provision_defaults() -> dict[str, str]:
     return provisioned
 
 
+def upstream_url_is_this_gateway(upstream_url: str | None, gateway_port: int) -> bool:
+    """Whether ``upstream_url`` names a loopback or all-interfaces address on the gateway's own port.
+
+    The SDK reads ``ANTHROPIC_BASE_URL`` from the environment, and clients are told
+    to set it to the gateway (``http://localhost:8000``); a gateway started from
+    such a shell would send every request to itself.
+    """
+    if not upstream_url:
+        return False
+    parsed = urlsplit(upstream_url)
+    if parsed.hostname is None:
+        return False
+    try:
+        port = parsed.port or {"http": 80, "https": 443}.get(parsed.scheme)
+    except ValueError:
+        return False
+    if port != gateway_port:
+        return False
+    if parsed.hostname == "localhost" or parsed.hostname.endswith(".localhost"):
+        return True
+    try:
+        address = ipaddress.ip_address(parsed.hostname)
+    except ValueError:
+        return False
+    return address.is_loopback or address.is_unspecified
+
+
 __all__ = [
     "create_app",
     "load_config_from_env",
@@ -789,6 +818,7 @@ __all__ = [
     "connect_redis",
     "configure_local_mode",
     "auto_provision_defaults",
+    "upstream_url_is_this_gateway",
 ]
 
 
@@ -857,6 +887,13 @@ if __name__ == "__main__":
 
         startup_path = config.get("startup_policy_path")
         port = config["gateway_port"]
+        upstream_url = os.environ.get("ANTHROPIC_BASE_URL")
+        if upstream_url_is_this_gateway(upstream_url, port):
+            raise SystemExit(
+                f"ANTHROPIC_BASE_URL={upstream_url} points at this gateway (port {port}), so it would send every "
+                "request to itself. Unset ANTHROPIC_BASE_URL in the gateway's environment, or set it to the "
+                "upstream API."
+            )
         logger.info(f"Policy configuration: startup_policy_path={startup_path or '(load from DB)'}")
         logger.info(f"Starting gateway on port {port}")
 

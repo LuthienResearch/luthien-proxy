@@ -27,7 +27,7 @@ from luthien_proxy.dependencies import (
     get_webhook_sender,
 )
 from luthien_proxy.llm import anthropic_client_cache
-from luthien_proxy.llm.anthropic_client import AnthropicClient
+from luthien_proxy.llm.anthropic_client import GATEWAY_HOP_HEADER, GATEWAY_INSTANCE_ID, AnthropicClient
 from luthien_proxy.observability.emitter import EventEmitterProtocol
 from luthien_proxy.pipeline import process_anthropic_request
 from luthien_proxy.policy_core.anthropic_execution_interface import (
@@ -80,6 +80,22 @@ async def require_ascii_headers(request: Request) -> None:
         raise HTTPException(status_code=401, detail="Invalid API key")
     if not _all_values_ascii(request, _FORWARDED_CLIENT_HEADERS):
         raise HTTPException(status_code=400, detail="Header values must be ASCII")
+
+
+async def reject_own_upstream_call(request: Request) -> None:
+    """Refuse a request this gateway sent upstream itself, which means its upstream URL points back at it.
+
+    Without this, every such request is forwarded to the gateway again, without end.
+    """
+    if any(matches_secret(value, GATEWAY_INSTANCE_ID) for value in request.headers.getlist(GATEWAY_HOP_HEADER)):
+        logger.error(
+            "Refused a request this gateway sent upstream itself: the upstream URL (ANTHROPIC_BASE_URL or a "
+            "policy's api_base) points back at this gateway"
+        )
+        raise HTTPException(
+            status_code=508,
+            detail="Loop detected: the gateway's upstream URL points back at the gateway",
+        )
 
 
 def _all_values_ascii(request: Request, names: tuple[str, ...]) -> bool:
@@ -266,6 +282,7 @@ async def check_rate_limit(
 @router.post("/v1/messages")
 async def anthropic_messages(
     request: Request,
+    _own_upstream_call: None = Depends(reject_own_upstream_call),
     _ascii_headers: None = Depends(require_ascii_headers),
     _rate_limit: None = Depends(check_rate_limit),
     client_and_credential: tuple[AnthropicClient, Credential | None] = Depends(resolve_anthropic_client),

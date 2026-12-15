@@ -20,7 +20,12 @@ from anthropic.types import (
 from anthropic.types.raw_message_delta_event import Delta
 from tests.constants import DEFAULT_TEST_MODEL
 
-from luthien_proxy.llm.anthropic_client import AnthropicClient, AnthropicUpstreamTransportError
+from luthien_proxy.llm.anthropic_client import (
+    GATEWAY_HOP_HEADER,
+    GATEWAY_INSTANCE_ID,
+    AnthropicClient,
+    AnthropicUpstreamTransportError,
+)
 from luthien_proxy.llm.types.anthropic import AnthropicRequest
 
 
@@ -372,6 +377,26 @@ class TestAnthropicClientStream:
         assert call_kwargs["temperature"] == 0.5
         assert call_kwargs["system"] == "Be concise."
         assert call_kwargs["stream"] is True
+
+    @pytest.mark.asyncio
+    async def test_upstream_calls_carry_this_gateway_id(
+        self, sample_request: AnthropicRequest, sample_message: Message, sample_stream_events: list
+    ):
+        """Both call paths mark themselves, so a call that loops back to this gateway can be refused."""
+        client = AnthropicClient(api_key="test-key")
+        mock_async_client = AsyncMock()
+        _mock_stream_for_message(mock_async_client, sample_message)
+        _mock_raw_stream(mock_async_client, sample_stream_events)
+        client._client = mock_async_client
+
+        await client.complete(sample_request, extra_headers={"anthropic-beta": "beta-1"})
+        async for _ in client.stream(sample_request):
+            pass
+
+        complete_headers = mock_async_client.messages.stream.call_args.kwargs["extra_headers"]
+        stream_headers = mock_async_client.messages.create.call_args.kwargs["extra_headers"]
+        assert complete_headers == {"anthropic-beta": "beta-1", GATEWAY_HOP_HEADER: GATEWAY_INSTANCE_ID}
+        assert stream_headers == {GATEWAY_HOP_HEADER: GATEWAY_INSTANCE_ID}
 
     @pytest.mark.asyncio
     async def test_stream_text_delta_content(self, sample_request: AnthropicRequest, sample_stream_events: list):

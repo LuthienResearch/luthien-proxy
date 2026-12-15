@@ -20,7 +20,51 @@ from luthien_proxy.main import (
     create_app,
     load_config_from_env,
     propagate_cli_overrides_to_env,
+    upstream_url_is_this_gateway,
 )
+
+
+class TestUpstreamUrlIsThisGateway:
+    """The gateway refuses to start when ANTHROPIC_BASE_URL points back at it."""
+
+    @pytest.mark.parametrize(
+        "upstream_url",
+        [
+            "http://localhost:8000",
+            "http://localhost:8000/",
+            "http://LOCALHOST:8000",
+            "http://app.localhost:8000",
+            "http://127.0.0.1:8000",
+            "http://127.8.9.10:8000/v1",
+            "http://[::1]:8000",
+            "http://[::ffff:127.0.0.1]:8000",
+            "http://0.0.0.0:8000",
+            "http://[::]:8000",
+        ],
+    )
+    def test_loopback_or_unspecified_on_the_gateway_port(self, upstream_url):
+        assert upstream_url_is_this_gateway(upstream_url, 8000)
+
+    def test_default_port_of_the_scheme_counts(self):
+        assert upstream_url_is_this_gateway("http://localhost", 80)
+        assert upstream_url_is_this_gateway("https://localhost", 443)
+
+    @pytest.mark.parametrize(
+        "upstream_url",
+        [
+            None,
+            "",
+            "https://api.anthropic.com",
+            "http://localhost:8001",
+            "http://localhost",
+            "http://10.0.0.5:8000",
+            "http://localhost.example.com:8000",
+            "http://localhost:99999",
+            "localhost:8000",
+        ],
+    )
+    def test_anything_else(self, upstream_url):
+        assert not upstream_url_is_this_gateway(upstream_url, 8000)
 
 
 class TestLoadConfigFromEnv:

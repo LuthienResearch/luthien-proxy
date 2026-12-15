@@ -10,7 +10,7 @@ from tests.constants import DEFAULT_TEST_MODEL
 
 from luthien_proxy.credential_manager import AuthConfig, AuthMode, CredentialManager
 from luthien_proxy.gateway_routes import is_passthrough_allowed
-from luthien_proxy.llm.anthropic_client import AnthropicClient
+from luthien_proxy.llm.anthropic_client import GATEWAY_HOP_HEADER, GATEWAY_INSTANCE_ID, AnthropicClient
 
 
 class TestAnthropicClientWithApiKey:
@@ -113,6 +113,37 @@ class TestGatewayAuthAndClientResolution:
                 headers={"Authorization": "Bearer test-proxy-key"},
             )
             assert response.status_code == 200
+
+    def test_request_sent_by_this_gateway_is_refused_with_508(self, mock_app):
+        """A request carrying this process's own id came back from its own upstream call: a loop."""
+        app, _, _, _ = mock_app
+
+        with patch("luthien_proxy.gateway_routes.process_anthropic_request", new_callable=AsyncMock) as mock_process:
+            client = TestClient(app, raise_server_exceptions=False)
+            response = client.post(
+                "/v1/messages",
+                json={"model": DEFAULT_TEST_MODEL, "messages": [{"role": "user", "content": "Hi"}], "max_tokens": 10},
+                headers={"Authorization": "Bearer test-proxy-key", GATEWAY_HOP_HEADER: GATEWAY_INSTANCE_ID},
+            )
+
+        assert response.status_code == 508
+        mock_process.assert_not_called()
+
+    def test_request_sent_by_another_gateway_is_served(self, mock_app):
+        """Chaining two gateways stays possible: only this process's own id is refused."""
+        app, _, _, _ = mock_app
+
+        with patch("luthien_proxy.gateway_routes.process_anthropic_request", new_callable=AsyncMock) as mock_process:
+            mock_process.return_value = MagicMock()
+            client = TestClient(app, raise_server_exceptions=False)
+            response = client.post(
+                "/v1/messages",
+                json={"model": DEFAULT_TEST_MODEL, "messages": [{"role": "user", "content": "Hi"}], "max_tokens": 10},
+                headers={"Authorization": "Bearer test-proxy-key", GATEWAY_HOP_HEADER: "another-gateway"},
+            )
+
+        assert response.status_code == 200
+        mock_process.assert_called_once()
 
     def test_client_key_mode_rejects_wrong_key(self, mock_app):
         app, _, credential_manager, _ = mock_app
