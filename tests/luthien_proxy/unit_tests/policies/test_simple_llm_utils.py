@@ -199,6 +199,44 @@ class TestParseJudgeAction:
         with pytest.raises(ValueError, match="JSON"):
             parse_judge_action("not json")
 
+    @pytest.mark.parametrize(
+        ("block", "message"),
+        [
+            ({"type": "text", "text": {"nested": "object"}}, "'text' must be a string"),
+            ({"type": "text", "text": 42}, "'text' must be a string"),
+            ({"type": "text", "text": None}, "'text' must be a string"),
+            ({"type": "tool_use", "name": "Bash", "input": "rm -rf /"}, "'input' must be a JSON object"),
+            ({"type": "tool_use", "name": "Bash", "input": ["rm", "-rf", "/"]}, "'input' must be a JSON object"),
+            ({"type": "tool_use", "name": "Bash", "input": 0}, "'input' must be a JSON object"),
+            ({"type": "tool_use", "name": "Bash", "input": None}, "'input' must be a JSON object"),
+            ({"type": "tool_use", "name": "", "input": {}}, "'name' must be a non-empty string"),
+            ({"type": "tool_use", "name": ["Bash"], "input": {}}, "'name' must be a non-empty string"),
+            ({"type": "image", "text": "x"}, "must be 'text' or 'tool_use'"),
+            ({"type": "thinking", "text": "x"}, "must be 'text' or 'tool_use'"),
+            ("just a string", "must be a JSON object"),
+            (["text", "hi"], "must be a JSON object"),
+        ],
+    )
+    def test_replacement_block_that_cannot_go_on_the_wire_is_rejected(self, block, message):
+        raw = json.dumps({"action": "replace", "blocks": [{"type": "text", "text": "ok"}, block]})
+        with pytest.raises(ValueError, match=message):
+            parse_judge_action(raw)
+
+    @pytest.mark.parametrize("blocks", [{"type": "text", "text": "hi"}, "text", 5])
+    def test_blocks_must_be_a_list(self, blocks):
+        with pytest.raises(ValueError, match="non-empty.*blocks"):
+            parse_judge_action(json.dumps({"action": "replace", "blocks": blocks}))
+
+    def test_tool_block_without_input_gets_an_empty_object(self):
+        result = parse_judge_action(json.dumps({"action": "replace", "blocks": [{"type": "tool_use", "name": "Ls"}]}))
+        assert result.blocks is not None
+        assert result.blocks[0].input == {}
+
+    def test_rejection_message_does_not_echo_the_block_type(self):
+        with pytest.raises(ValueError) as error:
+            parse_judge_action(json.dumps({"action": "replace", "blocks": [{"type": "secret-payload-xyz"}]}))
+        assert "secret-payload-xyz" not in str(error.value)
+
 
 class TestBuildJudgePrompt:
     """Test prompt construction."""
