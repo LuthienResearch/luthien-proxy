@@ -122,7 +122,7 @@ async def http_exception_handler(request: Request, exc: Exception) -> JSONRespon
                 "message": message,
             },
         }
-        return JSONResponse(status_code=http_exc.status_code, content=content)
+        return JSONResponse(status_code=http_exc.status_code, content=content, headers=http_exc.headers)
     return JSONResponse(
         status_code=http_exc.status_code,
         content={"detail": http_exc.detail},
