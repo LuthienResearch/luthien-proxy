@@ -549,7 +549,7 @@ def hackathon(path: str, proxy_ref: str | None, yes: bool) -> None:
         key = click.getchar()
         if key.lower() == "q":
             return
-    except (KeyboardInterrupt, EOFError):
+    except (KeyboardInterrupt, EOFError, OSError):
         return
 
     from luthien_cli.commands.claude import _launch_claude

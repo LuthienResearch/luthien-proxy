@@ -380,6 +380,40 @@ class TestHackathonCommand:
         assert "hackathon" in result.output.lower() or "fork" in result.output.lower()
 
 
+class TestHackathonLaunchPrompt:
+    """The final prompt that offers to launch Claude Code."""
+
+    def _run_hackathon(self, tmp_path, getchar):
+        config_path = tmp_path / "config.toml"
+        module = "luthien_cli.commands.hackathon"
+        with (
+            patch(f"{module}.DEFAULT_CONFIG_PATH", config_path),
+            patch(f"{module}._clone_repo", return_value=True),
+            patch(f"{module}._install_deps", return_value=True),
+            patch(f"{module}._start_hackathon_gateway", return_value=12345),
+            patch(f"{module}.wait_for_healthy", return_value=True),
+            patch(f"{module}.click.getchar", **getchar),
+            patch("luthien_cli.commands.claude._launch_claude") as mock_launch,
+        ):
+            result = CliRunner().invoke(hackathon, ["--path", str(tmp_path), "-y"])
+        return result, mock_launch
+
+    def test_without_a_terminal_finishes_without_launching_claude(self, tmp_path):
+        result, mock_launch = self._run_hackathon(
+            tmp_path, {"side_effect": OSError(6, "Device not configured", "/dev/tty")}
+        )
+
+        assert result.exit_code == 0, result.exception
+        assert "Gateway is running!" in result.output
+        mock_launch.assert_not_called()
+
+    def test_key_press_launches_claude(self, tmp_path):
+        result, mock_launch = self._run_hackathon(tmp_path, {"return_value": "x"})
+
+        assert result.exit_code == 0, result.exception
+        mock_launch.assert_called_once()
+
+
 class TestCheckoutProxyRef:
     """Tests for _checkout_proxy_ref()."""
 
