@@ -2,24 +2,29 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+import pytest_asyncio
 
 from luthien_proxy.request_log.models import (
     RequestLogDetailResponse,
     RequestLogEntry,
     RequestLogListResponse,
 )
+from luthien_proxy.request_log.recorder import RequestLogRecorder
 from luthien_proxy.request_log.service import (
     _parse_jsonb,
     _row_to_entry,
     get_transaction_logs,
     list_request_logs,
 )
+from luthien_proxy.utils.db import DatabasePool
+from luthien_proxy.utils.migration_check import check_migrations
 
 
 class TestParseJsonb:
@@ -452,6 +457,71 @@ class TestListRequestLogs:
         assert result.limit == 100
         assert result.offset == 50
         assert result.total == 250
+
+
+class TestSearchRequestLogs:
+    """Body search against rows written by the real recorder."""
+
+    @pytest_asyncio.fixture
+    async def sqlite_pool(self) -> AsyncIterator[DatabasePool]:
+        pool = DatabasePool("sqlite://:memory:")
+        await check_migrations(pool)
+        yield pool
+        await pool.close()
+
+    async def _record(self, pool: DatabasePool, transaction_id: str, *, prompt: str, reply: str) -> None:
+        recorder = RequestLogRecorder(pool, transaction_id)
+        recorder.record_inbound_request(method="POST", url="/v1/messages", headers={}, body={"prompt": prompt})
+        recorder.record_inbound_response(status=200, body={"reply": reply})
+        await recorder._write_logs()
+
+    async def _search(self, pool: DatabasePool, search: str) -> set[str]:
+        result = await list_request_logs(pool, search=search)
+        assert result.total == len(result.logs)
+        return {log.transaction_id for log in result.logs}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("search", ["München", "münchen", "Grüße aus", "日本", "😀", "naïve café", "é"])
+    async def test_non_ascii_search_matches_request_and_response_bodies(
+        self, sqlite_pool: DatabasePool, search: str
+    ) -> None:
+        text = "Grüße aus München, 日本語 😀 naïve café"
+        await self._record(sqlite_pool, "in-request", prompt=text, reply="ok")
+        await self._record(sqlite_pool, "in-response", prompt="hi", reply=text)
+        await self._record(sqlite_pool, "unrelated", prompt="Grusse aus Munchen", reply="ok")
+
+        assert await self._search(sqlite_pool, search) == {"in-request", "in-response"}
+
+    @pytest.mark.asyncio
+    async def test_non_ascii_search_does_not_match_other_characters(self, sqlite_pool: DatabasePool) -> None:
+        await self._record(sqlite_pool, "umlaut", prompt="München", reply="ok")
+
+        assert await self._search(sqlite_pool, "Mönchen") == set()
+        assert await self._search(sqlite_pool, "東京") == set()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("search", ["HELLO", '"prompt": "hello', "hello world"])
+    async def test_ascii_search_still_matches_the_stored_json_text(
+        self, sqlite_pool: DatabasePool, search: str
+    ) -> None:
+        await self._record(sqlite_pool, "ascii", prompt="hello world", reply="ok")
+
+        assert await self._search(sqlite_pool, search) == {"ascii"}
+
+    @pytest.mark.asyncio
+    async def test_postgres_search_term_is_bound_unescaped(self) -> None:
+        conn = AsyncMock()
+        conn.fetchrow.return_value = {"cnt": 0}
+        conn.fetch.return_value = []
+        pool = MagicMock(is_sqlite=False)
+        pool.connection.return_value.__aenter__.return_value = conn
+
+        await list_request_logs(pool, search="München")
+
+        _, *count_params = conn.fetchrow.await_args.args
+        _, *page_params = conn.fetch.await_args.args
+        assert count_params == ["München", "München"]
+        assert page_params[:2] == ["München", "München"]
 
 
 class TestGetTransactionLogs:

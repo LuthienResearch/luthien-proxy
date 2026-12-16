@@ -65,6 +65,11 @@ def _row_to_entry(row: Mapping[str, Any]) -> RequestLogEntry:
     )
 
 
+def _escape_non_ascii(text: str) -> str:
+    r"""Escape non-ASCII characters as ``\uXXXX``, the way json.dumps writes them into SQLite's body columns."""
+    return "".join(char if char.isascii() else json.dumps(char)[1:-1] for char in text)
+
+
 async def list_request_logs(
     db_pool: DatabasePool,
     *,
@@ -127,13 +132,14 @@ async def list_request_logs(
     if before:
         _add("started_at < ?", before)
     if search:
+        stored_search = _escape_non_ascii(search) if db_pool.is_sqlite else search
         _add(
             "(request_body::text ILIKE '%' || ? || '%' OR response_body::text ILIKE '%' || ? || '%')",
-            search,
+            stored_search,
         )
         # The search param is used twice in the clause, so add it again
         param_idx += 1
-        params.append(search)
+        params.append(stored_search)
         # Fix: rewrite the clause to use proper param indices
         conditions[-1] = (
             f"(request_body::text ILIKE '%' || ${param_idx - 1} || '%'"
