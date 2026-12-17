@@ -22,7 +22,9 @@ Trust model:
     (CRLF in ``session_id`` is malformed input, not an attack), or
     "exfiltration" of the operator's own secrets to a destination they
     configured. CRLF/NUL stripping and RFC 7230 token validation are input
-    hygiene — they keep failures legible, not safer.
+    hygiene — they keep failures legible, not safer. Non-ASCII characters in
+    expanded values are UTF-8 percent-encoded (``sess-é`` → ``sess-%C3%A9``),
+    because httpx only sends ASCII header values.
 
 Validation:
 
@@ -63,6 +65,7 @@ import logging
 import os
 import re
 from functools import lru_cache
+from urllib.parse import quote
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +100,8 @@ _HOP_BY_HOP_HEADERS = frozenset(
 )
 
 _KNOWN_VARS = frozenset({"session_id", "request_path"})
+
+_ASCII_CHARACTERS = "".join(chr(code) for code in range(128))
 
 
 def _validate_and_filter(parsed: dict[str, object]) -> dict[str, str]:
@@ -220,7 +225,13 @@ def _expand_template(template: str, session_id: str | None, request_path: str) -
 
     result = _TEMPLATE_PATTERN.sub(_replace, template)
     # Strip CRLF + NUL: keep failures legible at the HTTP layer.
-    return result.replace("\r", "").replace("\n", "").replace("\x00", "")
+    result = result.replace("\r", "").replace("\n", "").replace("\x00", "")
+    return _percent_encode_non_ascii(result)
+
+
+def _percent_encode_non_ascii(value: str) -> str:
+    """UTF-8 percent-encode non-ASCII, since httpx sends header values as ASCII; lone surrogates must not raise."""
+    return quote(value, safe=_ASCII_CHARACTERS, errors="surrogatepass")
 
 
 def expand_upstream_headers(
