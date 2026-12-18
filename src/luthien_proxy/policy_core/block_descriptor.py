@@ -16,6 +16,7 @@ class BlockDescriptor:
 
     type: str
     content: str
+    tool_name: str | None = None
 
 
 __all__ = ["BlockDescriptor"]

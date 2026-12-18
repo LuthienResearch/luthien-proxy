@@ -130,8 +130,10 @@ To allow the block unchanged:
 To replace the block with new content:
 {{"action": "replace", "blocks": [{{"type": "text", "text": "replacement text"}}]}}
 
-Blocks can be of type "text" (with a "text" field) or "tool_use" (with "name" \
-and "input" fields).
+Blocks are of type "text" (with a "text" field). When you replace a tool call, \
+a block can also be of type "tool_use" (with "name" and "input" fields), but only \
+to rewrite the input of that same tool: keep its name. You can't replace text \
+with a tool call or call a different tool.
 
 You may also be asked to evaluate a "thinking" block: the model's own \
 reasoning before it answers or calls a tool. A thinking block can't be \
@@ -221,6 +223,20 @@ def parse_judge_action(raw: str) -> JudgeAction:
     return JudgeAction(action="replace", blocks=tuple(_parse_replacement_block(block) for block in raw_blocks))
 
 
+def _check_replacement_tools(action: JudgeAction, judged_block: BlockDescriptor) -> None:
+    """Raise ValueError if the judge wrote a tool call that isn't a rewrite of the judged one.
+
+    The judged content is model output, so text injected into it could steer the
+    judge into a tool call the model never made. Replacing a thinking block only
+    drops it, and the judge's blocks are never sent, so those aren't checked.
+    """
+    if judged_block.type == "thinking":
+        return
+    for block in action.blocks or ():
+        if block.type == "tool_use" and block.name != judged_block.tool_name:
+            raise ValueError(f"Judge can't replace a {judged_block.type} block with a call to tool {block.name!r}")
+
+
 async def call_simple_llm_judge(
     config: SimpleLLMJudgeConfig,
     current_block: BlockDescriptor,
@@ -257,7 +273,9 @@ async def call_simple_llm_judge(
                 response_format={"type": "json_object"},
                 credential_override=credential_override,
             )
-            return parse_judge_action(result.text)
+            action = parse_judge_action(result.text)
+            _check_replacement_tools(action, current_block)
+            return action
         except InferenceInvalidCredentialError:
             # Permanent: the credential is rejected and won't be accepted on
             # retry. Fail fast instead of sleeping through every attempt.

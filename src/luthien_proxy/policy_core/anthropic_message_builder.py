@@ -736,7 +736,7 @@ class AnthropicMessageBuilder:
 
 def _descriptor_from_tool(name: str, input_json: str) -> BlockDescriptor:
     payload = input_json or "{}"
-    return BlockDescriptor(type="tool_use", content=f"{name}({payload})")
+    return BlockDescriptor(type="tool_use", content=f"{name}({payload})", tool_name=name)
 
 
 def _descriptor_from_thinking(buffered: "BufferedThinking") -> BlockDescriptor:

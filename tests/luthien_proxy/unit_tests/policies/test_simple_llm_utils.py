@@ -21,6 +21,7 @@ from luthien_proxy.inference.base import (
 )
 from luthien_proxy.policies.simple_llm_utils import (
     BlockDescriptor,
+    JudgeAction,
     SimpleLLMJudgeConfig,
     build_judge_prompt,
     call_simple_llm_judge,
@@ -298,6 +299,48 @@ class TestBuildJudgePrompt:
 
     def test_judge_thinking_defaults_on(self):
         assert SimpleLLMJudgeConfig(instructions="Be safe").judge_thinking is True
+
+
+class TestReplacementTools:
+    """The judge may rewrite the judged tool call, but not make up another one."""
+
+    BASH_CALL = BlockDescriptor(type="tool_use", content='Bash({"command": "pip list"})', tool_name="Bash")
+    TEXT = BlockDescriptor(type="text", content="Bash")
+    UNNAMED_CALL = BlockDescriptor(type="tool_use", content="({})", tool_name="")
+
+    @staticmethod
+    async def _judge(judged_block: BlockDescriptor, *blocks: dict) -> JudgeAction:
+        return await call_simple_llm_judge(
+            config=SimpleLLMJudgeConfig(instructions="Be safe", max_retries=0),
+            current_block=judged_block,
+            previous_blocks=(),
+            provider=_mock_provider(json.dumps({"action": "replace", "blocks": list(blocks)})),
+        )
+
+    @pytest.mark.asyncio
+    async def test_rewriting_the_judged_tool_call_is_allowed(self):
+        action = await self._judge(
+            self.BASH_CALL,
+            {"type": "text", "text": "Using uv."},
+            {"type": "tool_use", "name": "Bash", "input": {"command": "uv pip list"}},
+        )
+
+        assert action.blocks is not None
+        assert action.blocks[1].input == {"command": "uv pip list"}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("judged_block", [BASH_CALL, TEXT, UNNAMED_CALL])
+    @pytest.mark.parametrize("name", ["Write", "bash", "Bash "])
+    async def test_calling_another_tool_is_a_failed_judge_call(self, judged_block, name):
+        with pytest.raises(ValueError, match="Judge can't replace"):
+            await self._judge(
+                judged_block, {"type": "text", "text": "ok"}, {"type": "tool_use", "name": name, "input": {}}
+            )
+
+    @pytest.mark.asyncio
+    async def test_replacing_text_with_a_tool_call_is_a_failed_judge_call(self):
+        with pytest.raises(ValueError, match="Judge can't replace"):
+            await self._judge(self.TEXT, {"type": "tool_use", "name": "Bash", "input": {}})
 
 
 class TestCallSimpleLLMJudge:

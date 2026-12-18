@@ -2,8 +2,8 @@
 
 This policy evaluates each content block (text or tool_use) in an Anthropic LLM
 response against configurable instructions using a judge LLM. The judge can pass
-blocks through or replace them with different content, including cross-type
-replacement (e.g., replacing a tool_use with text).
+blocks through or replace them with different content. A tool_use can be replaced
+with text or with a rewritten call to the same tool; text only with text.
 
 Supports Anthropic API format, streaming and non-streaming.
 
@@ -136,8 +136,8 @@ class SimpleLLMPolicy(BasePolicy, AnthropicHookPolicy):
     """Policy that applies plain-English instructions to Anthropic LLM response blocks.
 
     Each content block is evaluated by a judge LLM which can pass it through
-    or replace it with different content. Supports cross-type replacement
-    (text <-> tool_use).
+    or replace it with different content. A tool_use can become text or a
+    rewritten call to the same tool; text can only become text.
 
     Config:
         model: Judge LLM model identifier (default: "claude-haiku-4-5")
@@ -322,6 +322,7 @@ class SimpleLLMPolicy(BasePolicy, AnthropicHookPolicy):
                 descriptor = BlockDescriptor(
                     type="tool_use",
                     content=f"{block.get('name', '')}({json.dumps(block.get('input', {}))})",
+                    tool_name=block.get("name", ""),
                 )
             else:
                 builder.commit_raw_block(block)
@@ -542,7 +543,11 @@ class SimpleLLMPolicy(BasePolicy, AnthropicHookPolicy):
         sibling tool judges. Order-preserving collection happens in
         `_handle_message_delta`.
         """
-        descriptor = BlockDescriptor(type="tool_use", content=f"{tool.name}({json.dumps(tool.parsed_input)})")
+        descriptor = BlockDescriptor(
+            type="tool_use",
+            content=f"{tool.name}({json.dumps(tool.parsed_input)})",
+            tool_name=tool.name,
+        )
         coro = self._judge_block(descriptor, state.builder.committed_descriptors, context)
         state.tool_judge.submit(_PendingTool(tool=tool), coro)
         return []
