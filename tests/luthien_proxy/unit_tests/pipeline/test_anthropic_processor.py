@@ -1457,6 +1457,76 @@ class TestExecutionPolicyRuntime:
         mock_anthropic_client.stream.assert_not_called()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("response_id", ["chatcmpl-123", "3f2b8c1e-0000-4000-8000-000000000000", ""])
+    async def test_non_streaming_response_keeps_an_upstream_id_without_msg_prefix(
+        self,
+        mock_request,
+        mock_emitter,
+        mock_anthropic_client,
+        response_id,
+    ):
+        """Anthropic-compatible upstreams may use their own message ids."""
+        mock_anthropic_client.complete = AsyncMock(
+            return_value={
+                "id": response_id,
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Backend complete response"}],
+                "model": DEFAULT_TEST_MODEL,
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 10, "output_tokens": 5},
+            }
+        )
+
+        response = await process_anthropic_request(
+            request=mock_request,
+            policy=NoOpPolicy(),
+            anthropic_client=mock_anthropic_client,
+            emitter=mock_emitter,
+        )
+
+        assert response.status_code == 200
+        payload = json.loads(response.body)
+        assert payload["id"] == response_id
+        assert payload["content"] == [{"type": "text", "text": "Backend complete response"}]
+
+    @pytest.mark.asyncio
+    async def test_non_streaming_blocked_tool_call_with_an_upstream_id_without_msg_prefix(
+        self,
+        mock_request,
+        mock_emitter,
+        mock_anthropic_client,
+    ):
+        mock_anthropic_client.complete = AsyncMock(
+            return_value={
+                "id": "chatcmpl-123",
+                "type": "message",
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "docker compose down"}}
+                ],
+                "model": DEFAULT_TEST_MODEL,
+                "stop_reason": "tool_use",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 10, "output_tokens": 5},
+            }
+        )
+
+        response = await process_anthropic_request(
+            request=mock_request,
+            policy=DogfoodSafetyPolicy(),
+            anthropic_client=mock_anthropic_client,
+            emitter=mock_emitter,
+        )
+
+        assert response.status_code == 200
+        payload = json.loads(response.body)
+        assert [block["type"] for block in payload["content"]] == ["text"]
+        assert "BLOCKED" in payload["content"][0]["text"]
+        assert payload["stop_reason"] == "end_turn"
+
+    @pytest.mark.asyncio
     async def test_streaming_policy_can_proxy_backend_stream(
         self,
         mock_request,
@@ -2828,7 +2898,7 @@ class TestNonStreamingWebhookErrorPath:
         from luthien_proxy.pipeline.anthropic_processor import _handle_execution_non_streaming
 
         response_obj: AnthropicResponse = {
-            "id": "msg_1",  # _is_anthropic_response_emission requires the msg_ prefix
+            "id": "msg_1",
             "type": "message",
             "role": "assistant",
             "content": [],
