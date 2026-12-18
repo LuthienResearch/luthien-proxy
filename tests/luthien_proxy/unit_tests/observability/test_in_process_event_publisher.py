@@ -52,6 +52,22 @@ class TestInProcessEventPublisher:
         assert len(received_b) == 1
 
     @pytest.mark.asyncio
+    async def test_end_streams_ends_open_and_later_streams(self):
+        publisher = InProcessEventPublisher()
+
+        async def consume() -> list[str]:
+            return [event async for event in publisher.stream_events(heartbeat_seconds=999)]
+
+        open_streams = [asyncio.create_task(consume()) for _ in range(2)]
+        await asyncio.sleep(0.01)
+
+        publisher.end_streams()
+
+        assert await asyncio.wait_for(asyncio.gather(*open_streams), timeout=2.0) == [[], []]
+        assert await asyncio.wait_for(consume(), timeout=0.5) == []
+        assert not publisher._subscribers
+
+    @pytest.mark.asyncio
     async def test_no_subscribers_does_not_error(self):
         publisher = InProcessEventPublisher()
         await publisher.publish_event("call-1", "test.event")  # should not raise

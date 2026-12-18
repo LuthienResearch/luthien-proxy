@@ -61,6 +61,7 @@ class RedisEventPublisher:
         """
         self.redis = redis_client
         self.channel = ACTIVITY_CHANNEL
+        self._streams_ended = asyncio.Event()
 
     async def publish_event(
         self,
@@ -92,8 +93,13 @@ class RedisEventPublisher:
         async for event in stream_activity_events(
             self.redis,
             heartbeat_seconds=heartbeat_seconds,
+            ended=self._streams_ended,
         ):
             yield event
+
+    def end_streams(self) -> None:
+        """End every open event stream, and any opened later, because the gateway is shutting down."""
+        self._streams_ended.set()
 
 
 def _decode_payload(message: dict[str, Any]) -> str:
@@ -115,6 +121,7 @@ async def stream_activity_events(
     redis_client: redis.Redis,
     heartbeat_seconds: float = HEARTBEAT_INTERVAL_SECONDS,
     timeout_seconds: float = REDIS_PUBSUB_TIMEOUT_SECONDS,
+    ended: asyncio.Event | None = None,
 ) -> AsyncGenerator[str, None]:
     r"""Stream activity events as Server-Sent Events.
 
@@ -122,6 +129,7 @@ async def stream_activity_events(
         redis_client: Redis client for pub/sub
         heartbeat_seconds: How often to send keepalive heartbeats
         timeout_seconds: Redis pub/sub poll timeout
+        ended: Ends the stream once set
 
     Yields:
         SSE-formatted strings (data: {...}\\n\\n)
@@ -133,7 +141,7 @@ async def stream_activity_events(
         logger.info("Started streaming activity events")
 
         try:
-            while True:
+            while ended is None or not ended.is_set():
                 if should_send_heartbeat(last_heartbeat, heartbeat_seconds):
                     last_heartbeat = time.monotonic()
                     yield heartbeat_event()

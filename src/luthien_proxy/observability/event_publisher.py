@@ -80,6 +80,10 @@ class EventPublisherProtocol(Protocol):
         """Async generator yielding SSE-formatted event strings."""
         ...
 
+    def end_streams(self) -> None:
+        """End every open event stream, and any opened later, because the gateway is shutting down."""
+        ...
+
 
 # --- In-process implementation ---
 
@@ -102,6 +106,7 @@ class InProcessEventPublisher:
     def __init__(self) -> None:
         """Initialize with empty subscriber set."""
         self._subscribers: set[_Subscriber] = set()
+        self._streams_ended = asyncio.Event()
 
     async def publish_event(
         self,
@@ -135,7 +140,7 @@ class InProcessEventPublisher:
         last_heartbeat = time.monotonic()
 
         try:
-            while True:
+            while not self._streams_ended.is_set():
                 if subscriber.dropped and subscriber.queue.empty():
                     logger.info("Ending activity stream of a dropped subscriber so it reconnects")
                     return
@@ -153,3 +158,7 @@ class InProcessEventPublisher:
             raise
         finally:
             self._subscribers.discard(subscriber)
+
+    def end_streams(self) -> None:
+        """End every open event stream, and any opened later, because the gateway is shutting down."""
+        self._streams_ended.set()

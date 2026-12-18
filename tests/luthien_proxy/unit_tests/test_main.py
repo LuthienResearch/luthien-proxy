@@ -9,13 +9,19 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
+import uvicorn
+from fastapi import FastAPI
+from fastapi.responses import StreamingResponse
 from fastapi.testclient import TestClient
 
 from luthien_proxy.credential_manager import AuthMode
 from luthien_proxy.main import (
+    GatewayServer,
     auto_provision_defaults,
     connect_db,
     connect_redis,
@@ -24,6 +30,7 @@ from luthien_proxy.main import (
     propagate_cli_overrides_to_env,
     upstream_url_is_this_gateway,
 )
+from luthien_proxy.observability.event_publisher import InProcessEventPublisher
 
 
 class TestUpstreamUrlIsThisGateway:
@@ -1135,3 +1142,48 @@ class TestPropagateCliOverridesToEnv:
             assert get_settings().gateway_port == 9999
         finally:
             clear_settings_cache()
+
+
+class TestGatewayServer:
+    """Test shutdown of the gateway's uvicorn server."""
+
+    @pytest.fixture
+    def socket_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            yield f"{directory}/gateway.sock"
+
+    @staticmethod
+    async def _start(app: FastAPI, socket_path: str) -> tuple[GatewayServer, asyncio.Task[None]]:
+        server = GatewayServer(uvicorn.Config(app, uds=socket_path, log_level="error"), app)
+        serving = asyncio.create_task(server.serve())
+        while not server.started:
+            await asyncio.sleep(0.01)
+        return server, serving
+
+    @pytest.mark.asyncio
+    async def test_shutdown_does_not_wait_for_an_open_activity_stream(self, socket_path):
+        publisher = InProcessEventPublisher()
+        app = FastAPI()
+        app.state.dependencies = SimpleNamespace(event_publisher=publisher)
+
+        @app.get("/stream")
+        async def stream() -> StreamingResponse:
+            return StreamingResponse(publisher.stream_events(), media_type="text/event-stream")
+
+        server, serving = await self._start(app, socket_path)
+        transport = httpx.AsyncHTTPTransport(uds=socket_path)
+        async with httpx.AsyncClient(transport=transport, base_url="http://gateway") as client:
+            async with client.stream("GET", "/stream") as response:
+                assert response.status_code == 200
+                server.should_exit = True
+                await asyncio.wait_for(serving, timeout=2.0)
+
+    @pytest.mark.asyncio
+    async def test_shutdown_without_an_event_publisher(self, socket_path):
+        app = FastAPI()
+        app.state.dependencies = SimpleNamespace(event_publisher=None)
+
+        server, serving = await self._start(app, socket_path)
+        server.should_exit = True
+
+        await asyncio.wait_for(serving, timeout=2.0)
