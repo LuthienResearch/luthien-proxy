@@ -92,6 +92,18 @@ class _StreamErrorEvent(TypedDict):
     error: _ErrorDetail
 
 
+class _AsciiJSONResponse(JSONResponse):
+    r"""JSONResponse that escapes non-ASCII characters, as the streaming path does.
+
+    Starlette's JSONResponse writes raw UTF-8, which cannot encode a lone
+    surrogate the upstream sent as a JSON escape such as ``\ud800``; escaping
+    keeps it a JSON escape instead of failing the reply.
+    """
+
+    def render(self, content: object) -> bytes:
+        return json.dumps(content, ensure_ascii=True, allow_nan=False, separators=(",", ":")).encode("utf-8")
+
+
 logger = logging.getLogger(__name__)
 tracer = trace.get_tracer(__name__)
 
@@ -1318,7 +1330,7 @@ async def _handle_execution_non_streaming(
                         output_tokens=usage.get("output_tokens", 0),
                     )
 
-            return JSONResponse(
+            return _AsciiJSONResponse(
                 content=final_response_payload,
                 headers={"X-Call-ID": call_id},
             )
