@@ -10,14 +10,17 @@ import httpx
 import pytest
 from anthropic import APIConnectionError as AnthropicConnectionError
 from anthropic import APIStatusError as AnthropicStatusError
+from anthropic._models import construct_type
 from anthropic.lib.streaming import MessageStreamEvent
 from anthropic.types import (
+    InputJSONDelta,
     RawContentBlockDeltaEvent,
     RawContentBlockStartEvent,
     RawContentBlockStopEvent,
     RawMessageDeltaEvent,
     RawMessageStartEvent,
     RawMessageStopEvent,
+    RawMessageStreamEvent,
     SignatureDelta,
     TextDelta,
     ThinkingDelta,
@@ -2023,6 +2026,79 @@ class TestReconstructResponseFromStreamEvents:
         assert len(result["content"]) == 1
         assert result["content"][0]["type"] == "redacted_thinking"
         assert result["content"][0]["data"] == "OPAQUEPAYLOAD"
+
+    def _reconstruct_single_block(self, start_block: dict, *deltas) -> dict:
+        """Reconstruct one block whose start event comes through the SDK's lenient parsing, as upstream events do."""
+        events = [
+            self._message_start(),
+            construct_type(
+                type_=RawMessageStreamEvent,
+                value={"type": "content_block_start", "index": 0, "content_block": start_block},
+            ),
+            *[RawContentBlockDeltaEvent(type="content_block_delta", index=0, delta=delta) for delta in deltas],
+            RawContentBlockStopEvent(type="content_block_stop", index=0),
+            RawMessageStopEvent(type="message_stop"),
+        ]
+        result = _reconstruct_response_from_stream_events(events)
+        assert result is not None
+        assert len(result["content"]) == 1
+        return dict(result["content"][0])
+
+    def test_text_from_start_event_comes_before_deltas(self):
+        block = self._reconstruct_single_block(
+            {"type": "text", "text": "secret start"}, TextDelta(type="text_delta", text=" and delta")
+        )
+
+        assert block["text"] == "secret start and delta"
+
+    def test_thinking_and_signature_from_start_event(self):
+        block = self._reconstruct_single_block(
+            {"type": "thinking", "thinking": "planned", "signature": "SIG0"},
+            ThinkingDelta(type="thinking_delta", thinking=" more"),
+        )
+
+        assert block["thinking"] == "planned more"
+        assert block["signature"] == "SIG0"
+
+    def test_tool_input_from_start_event_without_deltas(self):
+        block = self._reconstruct_single_block(
+            {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {"path": "/etc"}}
+        )
+
+        assert block["input"] == {"path": "/etc"}
+
+    def test_tool_input_deltas_replace_start_event_input(self):
+        block = self._reconstruct_single_block(
+            {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {"path": "/etc"}},
+            InputJSONDelta(type="input_json_delta", partial_json='{"path": '),
+            InputJSONDelta(type="input_json_delta", partial_json='"/tmp"}'),
+        )
+
+        assert block["input"] == {"path": "/tmp"}
+
+    @pytest.mark.parametrize(
+        ("start_block", "delta", "expected"),
+        [
+            ({"type": "text", "text": None}, TextDelta(type="text_delta", text="after"), {"text": "after"}),
+            ({"type": "text", "text": 123}, TextDelta(type="text_delta", text="after"), {"text": "after"}),
+            ({"type": "text"}, TextDelta(type="text_delta", text="after"), {"text": "after"}),
+            (
+                {"type": "thinking", "thinking": None, "signature": 7},
+                ThinkingDelta(type="thinking_delta", thinking="after"),
+                {"thinking": "after", "signature": ""},
+            ),
+            (
+                {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": "not an object"},
+                None,
+                {"input": {}},
+            ),
+        ],
+    )
+    def test_malformed_start_content_is_ignored(self, start_block, delta, expected):
+        """A hostile upstream must not break recording by sending the wrong types."""
+        block = self._reconstruct_single_block(start_block, *([delta] if delta else []))
+
+        assert {key: block[key] for key in expected} == expected
 
 
 class TestBuildUsage:
