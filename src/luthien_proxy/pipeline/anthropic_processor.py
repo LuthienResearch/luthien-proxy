@@ -85,6 +85,9 @@ class _ErrorDetail(TypedDict):
     message: str
 
 
+_EMPTY_STREAM_ERROR_MESSAGE = "Request blocked: policy evaluation unavailable. Contact your administrator."
+
+
 class _StreamErrorEvent(TypedDict):
     """Error event for mid-stream failures (when HTTP headers already sent)."""
 
@@ -979,6 +982,7 @@ async def _handle_execution_streaming(
             stream_completed = False
             cancelled = False
             final_status = 200
+            stream_error: str | None = None
             accumulated_events: list[MessageStreamEvent] = []
             with tracer.start_as_current_span("process_response") as response_span:
                 response_span.set_attribute("luthien.phase", "process_response")
@@ -1042,6 +1046,7 @@ async def _handle_execution_streaming(
                     else:
                         final_status = 500
                     error_event = _build_error_event(e, call_id)
+                    stream_error = error_event["error"]["message"]
                     yield _format_sse_event(error_event)
                 finally:
                     # Cancellation is distinct from "policy emitted nothing": the
@@ -1069,6 +1074,7 @@ async def _handle_execution_streaming(
                             {"summary": "Execution policy emitted zero streaming events"},
                         )
                         final_status = 500
+                        stream_error = _EMPTY_STREAM_ERROR_MESSAGE
                         # Yield happens at the END of finally below — if it fails
                         # (closed writer, client disconnected during empty-stream
                         # case), all the cleanup above still runs, including the
@@ -1210,8 +1216,8 @@ async def _handle_execution_streaming(
                     # recorder failure shouldn't crash the response generator
                     # mid-cleanup either.
                     try:
-                        request_log_recorder.record_inbound_response(status=final_status)
-                        request_log_recorder.record_outbound_response(status=final_status)
+                        request_log_recorder.record_inbound_response(status=final_status, error=stream_error)
+                        request_log_recorder.record_outbound_response(status=final_status, error=stream_error)
                         request_log_recorder.flush()
                     except Exception:
                         logger.exception("[%s] streaming recorder flush failed (non-fatal)", call_id)
@@ -1233,7 +1239,7 @@ async def _handle_execution_streaming(
                             type="error",
                             error=_ErrorDetail(
                                 type="api_error",
-                                message="Request blocked: policy evaluation unavailable. Contact your administrator.",
+                                message=_EMPTY_STREAM_ERROR_MESSAGE,
                             ),
                         )
                         yield _format_sse_event(empty_stream_error)
@@ -1264,6 +1270,8 @@ async def _handle_execution_non_streaming(
     final_response: AnthropicResponse | None = None
     response_count = 0
     final_status = 200
+    error_message: str | None = None
+    request_logged = False
 
     try:
         with tracer.start_as_current_span("process_response") as span:
@@ -1342,6 +1350,7 @@ async def _handle_execution_non_streaming(
             # actually a successful response. The streaming path achieves the
             # same isolation by firing the webhook BEFORE recorder.flush();
             # non-streaming inverts the order, so we wrap-and-swallow instead.
+            request_logged = True
             try:
                 request_log_recorder.record_outbound_response(body=final_response_payload, status=200)
                 request_log_recorder.record_inbound_response(status=200, body=final_response_payload)
@@ -1364,6 +1373,7 @@ async def _handle_execution_non_streaming(
             )
     except BackendAPIError as e:
         final_status = e.status_code
+        error_message = e.message
         raise
     except asyncio.CancelledError:
         # CancelledError is a BaseException; without this branch the webhook
@@ -1371,8 +1381,9 @@ async def _handle_execution_non_streaming(
         # contradictory pair. 499 = Client Closed Request (nginx convention).
         final_status = 499
         raise
-    except Exception:
+    except Exception as e:
         final_status = 500
+        error_message = client_error_detail(str(e), "An internal error occurred while processing the request.")
         raise
     except BaseException:
         # Other BaseException subclasses (KeyboardInterrupt, SystemExit) would
@@ -1386,14 +1397,8 @@ async def _handle_execution_non_streaming(
         # Fire the webhook regardless of success/failure so consumers see
         # streaming AND non-streaming failures symmetrically (R4.2). Usage
         # data is empty on the error path; consumers should filter on success.
-        #
-        # Ordering note: on the success path the request_log_recorder has
-        # already been flushed inside the try block above. On the error path
-        # the recorder is NOT flushed (preexisting non-streaming behavior —
-        # request log rows for failed non-streaming requests are silently
-        # dropped). The webhook fire is independent of recorder state either
-        # way; consumers wanting failed-request audit trails should use the
-        # webhook itself rather than the request log table.
+        if not request_logged:
+            _record_failed_call(request_log_recorder, final_status, error_message, call_id)
         _duration_ms = int((time.monotonic() - request_start_time) * 1000)
         _fire_webhook_for_completion(
             webhook_sender=webhook_sender,
@@ -1406,6 +1411,16 @@ async def _handle_execution_non_streaming(
             success=final_status == 200 and final_response is not None,
             http_status=final_status,
         )
+
+
+def _record_failed_call(request_log_recorder: RequestLogRecorder, status: int, error: str | None, call_id: str) -> None:
+    """Write the request log rows of a call that did not complete, without letting a recorder failure escape."""
+    try:
+        request_log_recorder.record_outbound_response(status=status, error=error)
+        request_log_recorder.record_inbound_response(status=status, error=error)
+        request_log_recorder.flush()
+    except Exception:
+        logger.exception("[%s] non-streaming recorder flush failed for a failed call (non-fatal)", call_id)
 
 
 def _format_sse_event(event: MessageStreamEvent | _StreamErrorEvent) -> str:

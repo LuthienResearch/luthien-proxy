@@ -137,6 +137,7 @@ class RequestLogRecorder:
         self._transaction_id = transaction_id
         self._inbound = _PendingLog(direction="inbound", transaction_id=transaction_id)
         self._outbound = _PendingLog(direction="outbound", transaction_id=transaction_id)
+        self._outbound_requested = False
 
     # -- Inbound (client ↔ proxy) ------------------------------------------
 
@@ -194,6 +195,7 @@ class RequestLogRecorder:
         endpoint: str | None = None,
     ) -> None:
         """Capture the request sent to the backend LLM."""
+        self._outbound_requested = True
         self._outbound.http_method = method
         self._outbound.url = url
         self._outbound.request_body = body
@@ -243,11 +245,12 @@ class RequestLogRecorder:
         return serialized
 
     async def _write_logs(self) -> None:
-        """Insert both inbound and outbound rows."""
+        """Insert the inbound row, and the outbound row if a request was sent upstream."""
+        pending_logs = (self._inbound, self._outbound) if self._outbound_requested else (self._inbound,)
         failed_pending: _PendingLog | None = None
         try:
             async with self._db_pool.connection() as conn:
-                for pending in (self._inbound, self._outbound):
+                for pending in pending_logs:
                     failed_pending = pending
                     await _insert_log_row(conn, pending, self._serialize_body)
         except DatabaseWriteError as exc:

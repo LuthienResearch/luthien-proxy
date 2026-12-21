@@ -30,6 +30,7 @@ from luthien_proxy.request_log.recorder import (
     create_recorder,
 )
 from luthien_proxy.utils.db import DatabasePool, DatabaseWriteError
+from luthien_proxy.utils.migration_check import check_migrations
 
 
 class Test_PendingLog:
@@ -506,6 +507,49 @@ class TestRequestLogRecorder:
         assert json.loads(args[9]) == {"request": "body�", "_sanitized": {"nul_replaced": 1}}
         assert json.loads(args[11]) == {"x�response": "header", "_sanitized": {"nul_replaced": 1}}
         assert json.loads(args[12]) == {"response": "body�", "_sanitized": {"nul_replaced": 1}}
+
+    @pytest.mark.asyncio
+    async def test_write_logs_skips_outbound_row_when_nothing_was_sent_upstream(self) -> None:
+        """A call that failed before reaching the backend has no outbound side to record."""
+        mock_conn = AsyncMock()
+        mock_conn.execute = AsyncMock()
+        db_pool = MagicMock(spec=DatabasePool)
+        db_pool.connection = MagicMock()
+        db_pool.connection.return_value.__aenter__ = AsyncMock(return_value=mock_conn)
+        db_pool.connection.return_value.__aexit__ = AsyncMock(return_value=None)
+        recorder = RequestLogRecorder(db_pool, "txn-early-failure")
+        recorder.record_inbound_request(method="POST", url="http://example.com", headers={}, body={})
+        recorder.record_outbound_response(status=500, error="blocked")
+        recorder.record_inbound_response(status=500, error="blocked")
+
+        await recorder._write_logs()
+
+        assert mock_conn.execute.call_count == 1
+        assert mock_conn.execute.call_args_list[0][0][5] == "inbound"
+
+    @pytest.mark.asyncio
+    async def test_failed_call_is_stored_with_its_status_and_error(self) -> None:
+        db_pool = DatabasePool("sqlite://:memory:")
+        await check_migrations(db_pool)
+        try:
+            recorder = RequestLogRecorder(db_pool, "txn-failed")
+            recorder.record_inbound_request(method="POST", url="http://example.com/v1/messages", headers={}, body={})
+            recorder.record_outbound_request(body={}, model="claude")
+            recorder.record_outbound_response(status=400, error="max_tokens is too large")
+            recorder.record_inbound_response(status=400, error="max_tokens is too large")
+
+            await recorder._write_logs()
+
+            pool = await db_pool.get_pool()
+            rows = await pool.fetch(
+                "SELECT direction, response_status, error FROM request_logs WHERE transaction_id = $1", "txn-failed"
+            )
+            assert sorted((row["direction"], row["response_status"], row["error"]) for row in rows) == [
+                ("inbound", 400, "max_tokens is too large"),
+                ("outbound", 400, "max_tokens is too large"),
+            ]
+        finally:
+            await db_pool.close()
 
     @pytest.mark.asyncio
     async def test_write_logs_handles_none_json_fields(self) -> None:
