@@ -77,6 +77,6 @@ VOLUME ["/var/lib/postgresql/data", "/data"]
 EXPOSE 8000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD curl -f http://localhost:${GATEWAY_PORT:-8000}/health && redis-cli ping && pg_isready -q || exit 1
+    CMD curl -f http://localhost:${GATEWAY_PORT:-${PORT:-8000}}/health && redis-cli ping && pg_isready -q || exit 1
 
 CMD ["/app/docker/standalone-entry.sh"]
