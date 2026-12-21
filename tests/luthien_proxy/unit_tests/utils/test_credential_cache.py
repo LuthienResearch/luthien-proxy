@@ -73,6 +73,23 @@ class TestInProcessCredentialCache:
         assert keys == ["prefix:b"]
 
     @pytest.mark.asyncio
+    async def test_scan_iter_allows_reads_writes_and_deletes_while_iterating(self):
+        """Listing cached credentials reads each key, which moves it in the LRU order."""
+        cache = InProcessCredentialCache()
+        await cache.setex("prefix:a", 60, "va")
+        await cache.setex("prefix:b", 60, "vb")
+        await cache.setex("prefix:c", 60, "vc")
+
+        seen = []
+        async for key in cache.scan_iter(match="prefix:*"):
+            seen.append((key, await cache.get(key)))
+            await cache.setex("prefix:new", 60, "vn")
+            await cache.delete("prefix:c")
+
+        assert seen == [("prefix:a", "va"), ("prefix:b", "vb"), ("prefix:c", None)]
+        assert await cache.get("prefix:new") == "vn"
+
+    @pytest.mark.asyncio
     async def test_unlink_bulk_deletes(self):
         cache = InProcessCredentialCache()
         await cache.setex("a", 60, "va")

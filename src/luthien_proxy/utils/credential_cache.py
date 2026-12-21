@@ -78,11 +78,14 @@ class InProcessCredentialCache:
         self._data[key] = (value, time.monotonic() + ttl)
 
     def _make_room(self) -> None:
+        self._drop_expired()
+        while len(self._data) >= self._max_entries:
+            del self._data[next(iter(self._data))]
+
+    def _drop_expired(self) -> None:
         now = time.monotonic()
         for key in [key for key, (_, expires_at) in self._data.items() if now >= expires_at]:
             del self._data[key]
-        while len(self._data) >= self._max_entries:
-            del self._data[next(iter(self._data))]
 
     async def delete(self, key: str) -> bool:
         """Delete a key, returning True if it existed."""
@@ -101,17 +104,14 @@ class InProcessCredentialCache:
         return remaining
 
     async def scan_iter(self, *, match: str) -> AsyncIterator[str]:
-        """Yield keys matching a glob pattern, skipping expired entries."""
-        now = time.monotonic()
-        expired: list[str] = []
-        for key, (_, expires_at) in self._data.items():
-            if now >= expires_at:
-                expired.append(key)
-                continue
-            if fnmatch.fnmatch(key, match):
-                yield key
-        for key in expired:
-            del self._data[key]
+        """Yield keys matching a glob pattern, skipping expired entries.
+
+        The matching keys are collected before the first one is yielded, so the
+        caller may read, write or delete entries while it iterates.
+        """
+        self._drop_expired()
+        for key in [key for key in self._data if fnmatch.fnmatch(key, match)]:
+            yield key
 
     async def unlink(self, *keys: str) -> int:
         """Delete multiple keys, returning the count of keys removed."""

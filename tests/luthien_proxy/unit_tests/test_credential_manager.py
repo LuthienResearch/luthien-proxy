@@ -500,6 +500,22 @@ class TestListCached:
         result = await manager.list_cached()
         assert result == []
 
+    @pytest.mark.asyncio
+    async def test_lists_keys_cached_in_process(self):
+        """Without Redis, reading each entry while listing moves it in the cache, which must not break the listing."""
+        manager = CredentialManager(db_pool=None, cache=InProcessCredentialCache())
+
+        async def count_tokens(credential: str, *, is_bearer: bool) -> bool | None:
+            return credential == "good-key"
+
+        with patch.object(manager, "_call_count_tokens", count_tokens):
+            await manager.validate_credential("good-key", is_bearer=False)
+            await manager.validate_credential("bad-key", is_bearer=False)
+
+        result = await manager.list_cached()
+
+        assert sorted(entry.valid for entry in result) == [False, True]
+
 
 class TestInvalidateAll:
     @pytest.mark.asyncio
