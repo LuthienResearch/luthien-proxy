@@ -22,6 +22,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 from redis.asyncio import Redis
 from starlette.middleware.base import BaseHTTPMiddleware
+from uvicorn.main import STARTUP_FAILURE
 
 from luthien_proxy.admin import router as admin_router
 from luthien_proxy.config_fields import CONFIG_FIELDS, CONFIG_FIELDS_BY_NAME
@@ -893,6 +894,8 @@ if __name__ == "__main__":
             server_config = uvicorn.Config(app, host="0.0.0.0", port=port, log_level=log_level)
             server = uvicorn.Server(server_config)
             await server.serve()
+            if not server.started:
+                raise SystemExit(STARTUP_FAILURE)
         finally:
             if db_pool:
                 await db_pool.close()
