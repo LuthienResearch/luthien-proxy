@@ -37,6 +37,17 @@ logger = logging.getLogger(__name__)
 ACTIVITY_CHANNEL = "luthien:activity"
 
 
+def activity_channel(redis_client: redis.Redis) -> str:
+    """Name the activity channel after the client's Redis database.
+
+    Pub/sub channels are shared by every database on a Redis server, so
+    gateways that keep their data apart with different database numbers would
+    otherwise see each other's activity.
+    """
+    database = redis_client.connection_pool.connection_kwargs.get("db") or 0
+    return f"{ACTIVITY_CHANNEL}:{database}"
+
+
 class RedisEventPublisher:
     """Simplified event publisher for real-time UI via Redis pub/sub.
 
@@ -44,7 +55,7 @@ class RedisEventPublisher:
     the real-time activity monitor UI. It's designed to be a thin bridge that
     keeps the UI working while OpenTelemetry handles detailed tracing.
 
-    Events are published to the "luthien:activity" channel in this format:
+    Events are published to the "luthien:activity:<db>" channel in this format:
     {
         "call_id": "abc123",
         "event_type": "policy.content_filtered",
@@ -60,7 +71,7 @@ class RedisEventPublisher:
             redis_client: Async Redis client for pub/sub
         """
         self.redis = redis_client
-        self.channel = ACTIVITY_CHANNEL
+        self.channel = activity_channel(redis_client)
         self._streams_ended = asyncio.Event()
 
     async def publish_event(
@@ -135,7 +146,7 @@ async def stream_activity_events(
         SSE-formatted strings (data: {...}\\n\\n)
     """
     async with redis_client.pubsub() as pubsub:
-        await pubsub.subscribe(ACTIVITY_CHANNEL)
+        await pubsub.subscribe(activity_channel(redis_client))
         last_heartbeat = time.monotonic()
 
         logger.info("Started streaming activity events")
