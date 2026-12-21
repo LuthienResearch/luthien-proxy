@@ -46,6 +46,7 @@ class Settings(_SettingsBase):
     log_level: str = "info"
     verbose_client_errors: bool = False
     trust_user_id_header: bool = False
+    graceful_shutdown_timeout_seconds: int = 1
 
     # ── auth ────────────────────────────────────────────────────────
     client_api_key: str | None = None

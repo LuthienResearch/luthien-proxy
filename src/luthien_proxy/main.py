@@ -698,6 +698,29 @@ def load_config_from_env(settings: Settings | None = None) -> dict:
     }
 
 
+def create_server_config(app: FastAPI, port: int, log_level: str, settings: Settings) -> uvicorn.Config:
+    """Build the uvicorn config the gateway is served with.
+
+    Uvicorn waits for every open response before it runs the lifespan shutdown,
+    and with no limit a stream whose client stopped reading keeps the gateway
+    from ever shutting down, so the wait is capped.
+
+    Raises:
+        ValueError: If the graceful shutdown timeout is negative.
+    """
+    if settings.graceful_shutdown_timeout_seconds < 0:
+        raise ValueError(
+            f"graceful_shutdown_timeout_seconds must be >= 0 (got {settings.graceful_shutdown_timeout_seconds})"
+        )
+    return uvicorn.Config(
+        app,
+        host="0.0.0.0",
+        port=port,
+        log_level=log_level,
+        timeout_graceful_shutdown=settings.graceful_shutdown_timeout_seconds,
+    )
+
+
 def configure_local_mode() -> None:
     """Force-set env vars for dockerless local mode.
 
@@ -947,7 +970,7 @@ if __name__ == "__main__":
                 )
                 log_level = "info"
             logger.info(f"Using log level: {log_level}")
-            server_config = uvicorn.Config(app, host="0.0.0.0", port=port, log_level=log_level)
+            server_config = create_server_config(app, port, log_level, get_settings())
             server = GatewayServer(server_config, app)
             await server.serve()
             if not server.started:
