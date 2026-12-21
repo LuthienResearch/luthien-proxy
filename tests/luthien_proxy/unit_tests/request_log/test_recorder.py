@@ -552,6 +552,68 @@ class TestRequestLogRecorder:
             await db_pool.close()
 
     @pytest.mark.asyncio
+    async def test_write_logs_replaces_nul_and_lone_surrogates_in_text_fields(self) -> None:
+        """Postgres text columns reject NUL and lone surrogates, which would drop the whole row."""
+        mock_conn = AsyncMock()
+        mock_conn.execute = AsyncMock()
+        db_pool = MagicMock(spec=DatabasePool)
+        db_pool.connection = MagicMock()
+        db_pool.connection.return_value.__aenter__ = AsyncMock(return_value=mock_conn)
+        db_pool.connection.return_value.__aexit__ = AsyncMock(return_value=None)
+        recorder = RequestLogRecorder(db_pool, "txn-789")
+        recorder.record_inbound_request(
+            method="PO\x00ST",
+            url="http://example.com/\x00",
+            headers={},
+            body={},
+            session_id="sess\x00ion",
+            user_id="us\ud800er",
+            model="claude\x00x",
+            endpoint="/v1/mess\udfffages",
+        )
+        recorder.record_inbound_response(status=400, error="bad model claude\x00x \ud83d")
+
+        await recorder._write_logs()
+
+        args = mock_conn.execute.call_args_list[0][0]
+        assert args[3] == "sess\ufffdion"
+        assert args[4] == "us\ufffder"
+        assert args[6] == "PO\ufffdST"
+        assert args[7] == "http://example.com/\ufffd"
+        assert args[16] == "claude\ufffdx"
+        assert args[18] == "/v1/mess\ufffdages"
+        assert args[19] == "bad model claude\ufffdx \ufffd"
+
+    @pytest.mark.asyncio
+    async def test_write_logs_keeps_both_rows_for_unstorable_text_on_sqlite(self) -> None:
+        """A client must not be able to keep its request out of the log with characters the database rejects."""
+        db_pool = DatabasePool("sqlite://:memory:")
+        await check_migrations(db_pool)
+        try:
+            recorder = RequestLogRecorder(db_pool, "txn-sqlite")
+            recorder.record_inbound_request(
+                method="POST",
+                url="http://example.com/v1/messages",
+                headers={},
+                body={},
+                model="claude\x00\ud800x",
+            )
+            recorder.record_inbound_response(status=200)
+            recorder.record_outbound_request(body={}, model="claude\x00\ud800x")
+            recorder.record_outbound_response(status=200)
+
+            await recorder._write_logs()
+
+            pool = await db_pool.get_pool()
+            rows = await pool.fetch("SELECT direction, model FROM request_logs WHERE transaction_id = $1", "txn-sqlite")
+            assert sorted((row["direction"], row["model"]) for row in rows) == [
+                ("inbound", "claude\ufffd\ufffdx"),
+                ("outbound", "claude\ufffd\ufffdx"),
+            ]
+        finally:
+            await db_pool.close()
+
+    @pytest.mark.asyncio
     async def test_write_logs_handles_none_json_fields(self) -> None:
         """_write_logs() passes None for missing JSON fields."""
         mock_conn = AsyncMock()

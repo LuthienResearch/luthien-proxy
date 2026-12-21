@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -28,6 +29,16 @@ logger = logging.getLogger(__name__)
 
 # Bodies larger than this are replaced with a truncation notice
 MAX_BODY_BYTES = 1_048_576  # 1 MB
+
+_UNSTORABLE_TEXT = re.compile("[\x00\ud800-\udfff]")
+_REPLACEMENT_CHARACTER = "\ufffd"
+
+
+def _storable_text(value: str | None) -> str | None:
+    """Replace NUL characters and lone surrogates, which Postgres text columns reject."""
+    if value is None:
+        return None
+    return _UNSTORABLE_TEXT.sub(_REPLACEMENT_CHARACTER, value)
 
 
 def _log_task_exception(task: asyncio.Task[None]) -> None:
@@ -93,11 +104,11 @@ async def _insert_log_row(
             """,
             str(uuid.uuid4()),
             pending.transaction_id,
-            pending.session_id,
-            pending.user_id,
+            _storable_text(pending.session_id),
+            _storable_text(pending.user_id),
             pending.direction,
-            pending.http_method,
-            pending.url,
+            _storable_text(pending.http_method),
+            _storable_text(pending.url),
             json.dumps(sanitize_for_jsonb(pending.request_headers)) if pending.request_headers else None,
             serialize_body(pending.request_body),
             pending.response_status,
@@ -106,10 +117,10 @@ async def _insert_log_row(
             pending.started_at,
             pending.completed_at,
             pending.duration_ms,
-            pending.model,
+            _storable_text(pending.model),
             pending.is_streaming,
-            pending.endpoint,
-            pending.error,
+            _storable_text(pending.endpoint),
+            _storable_text(pending.error),
         )
     except Exception as exc:
         raise DatabaseWriteError(
