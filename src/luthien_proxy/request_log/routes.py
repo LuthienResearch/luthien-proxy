@@ -16,6 +16,7 @@ from luthien_proxy.auth import verify_admin_token
 from luthien_proxy.dependencies import get_db_pool
 from luthien_proxy.settings import client_error_detail
 from luthien_proxy.utils.constants import SQL_BIGINT_MAX
+from luthien_proxy.utils.nul_free import NulFreeStr
 
 from .models import RequestLogDetailResponse, RequestLogListResponse
 from .service import get_transaction_logs, list_request_logs
@@ -38,15 +39,6 @@ def _convertible_to_utc(value: datetime) -> datetime:
 
 
 UtcConvertibleDatetime = Annotated[datetime, AfterValidator(_convertible_to_utc)]
-
-
-def _without_nul(value: str) -> str:
-    if "\x00" in value:
-        raise ValueError("must not contain a NUL character")
-    return value
-
-
-NulFreeStr = Annotated[str, AfterValidator(_without_nul)]
 
 
 @router.get("", response_model=RequestLogListResponse)

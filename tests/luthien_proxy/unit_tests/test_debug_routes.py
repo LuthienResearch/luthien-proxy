@@ -15,8 +15,9 @@ directly since they call handlers without going through FastAPI's Depends().
 from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
 
 from luthien_proxy.debug.models import (
     CallDiffResponse,
@@ -259,3 +260,38 @@ class TestListRecentCallsRoute:
         assert exc_info.value.detail == "Internal server error"
         assert "connection" not in exc_info.value.detail.lower()
         assert "10.0.0.5" not in exc_info.value.detail
+
+
+class TestUnstorableCharactersRejected:
+    """A call id the database can't look up is refused with 422 instead of failing the query."""
+
+    @pytest.fixture
+    async def client(self):
+        from luthien_proxy.auth import verify_admin_token
+        from luthien_proxy.debug.routes import router
+        from luthien_proxy.dependencies import get_db_pool
+        from luthien_proxy.utils.db import DatabasePool
+        from luthien_proxy.utils.migration_check import check_migrations
+
+        pool = DatabasePool("sqlite://:memory:")
+        await check_migrations(pool)
+        app = FastAPI()
+        app.include_router(router)
+        app.dependency_overrides[verify_admin_token] = lambda: AUTH_TOKEN
+        app.dependency_overrides[get_db_pool] = lambda: pool
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            yield client
+        await pool.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("path", ["/api/debug/calls/a%00b", "/api/debug/calls/a%00b/diff"])
+    async def test_call_id_with_nul(self, client, path):
+        response = await client.get(path)
+
+        assert response.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_unknown_call_id_still_returns_404(self, client):
+        response = await client.get("/api/debug/calls/no-such-call")
+
+        assert response.status_code == 404
