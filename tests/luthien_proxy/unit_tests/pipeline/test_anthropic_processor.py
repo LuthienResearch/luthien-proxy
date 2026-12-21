@@ -35,7 +35,7 @@ from tests.constants import DEFAULT_TEST_MODEL
 from tests.luthien_proxy.fixtures.policy_context import make_policy_context
 
 from luthien_proxy.exceptions import BackendAPIError
-from luthien_proxy.llm.anthropic_client import AnthropicUpstreamTransportError
+from luthien_proxy.llm.anthropic_client import AnthropicUpstreamResponseError, AnthropicUpstreamTransportError
 from luthien_proxy.llm.types.anthropic import AnthropicRequest, AnthropicResponse, build_usage
 from luthien_proxy.pipeline.anthropic_processor import (
     _AnthropicPolicyIO,
@@ -1360,6 +1360,18 @@ class TestHandleAnthropicError:
 
         assert exc_info.value.status_code == 502
         assert exc_info.value.error_type == "api_connection_error"
+
+    def test_upstream_response_error_raises_backend_api_error(self):
+        """A response the SDK couldn't assemble (e.g. tool input with a lone surrogate escape)
+        is the backend's fault: 502, not an unclassified 500."""
+        exc = AnthropicUpstreamResponseError("lone leading surrogate in hex escape at line 1 column 14")
+
+        with pytest.raises(BackendAPIError) as exc_info:
+            _handle_anthropic_error(exc, "test-call")
+
+        assert exc_info.value.status_code == 502
+        assert exc_info.value.error_type == "api_error"
+        assert "surrogate" not in exc_info.value.message
 
 
 class _InvalidStreamCompletePolicy:
