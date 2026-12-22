@@ -40,19 +40,28 @@ def _convertible_to_utc(value: datetime) -> datetime:
 UtcConvertibleDatetime = Annotated[datetime, AfterValidator(_convertible_to_utc)]
 
 
+def _without_nul(value: str) -> str:
+    if "\x00" in value:
+        raise ValueError("must not contain a NUL character")
+    return value
+
+
+NulFreeStr = Annotated[str, AfterValidator(_without_nul)]
+
+
 @router.get("", response_model=RequestLogListResponse)
 async def list_logs(
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0, le=SQL_BIGINT_MAX),
     direction: str | None = Query(default=None, pattern="^(inbound|outbound)$"),
-    endpoint: str | None = Query(default=None),
-    session_id: str | None = Query(default=None),
-    user_id: str | None = Query(default=None),
+    endpoint: NulFreeStr | None = Query(default=None),
+    session_id: NulFreeStr | None = Query(default=None),
+    user_id: NulFreeStr | None = Query(default=None),
     status: int | None = Query(default=None, ge=100, le=599),
-    model: str | None = Query(default=None),
+    model: NulFreeStr | None = Query(default=None),
     after: UtcConvertibleDatetime | None = Query(default=None),
     before: UtcConvertibleDatetime | None = Query(default=None),
-    search: str | None = Query(default=None),
+    search: NulFreeStr | None = Query(default=None),
     _: str = Depends(verify_admin_token),
     db_pool: db.DatabasePool | None = Depends(get_db_pool),
 ) -> RequestLogListResponse:
@@ -82,7 +91,7 @@ async def list_logs(
 
 @router.get("/{transaction_id}", response_model=RequestLogDetailResponse)
 async def get_transaction(
-    transaction_id: str,
+    transaction_id: NulFreeStr,
     _: str = Depends(verify_admin_token),
     db_pool: db.DatabasePool | None = Depends(get_db_pool),
 ) -> RequestLogDetailResponse:

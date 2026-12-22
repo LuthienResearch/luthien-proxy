@@ -274,6 +274,12 @@ class TestListLogsQueryValidation:
             pytest.param({"before": "2026-13-01"}, id="before-month-13"),
             pytest.param({"after": "0001-01-01T00:00:00+14:00"}, id="after-before-year-1-in-utc"),
             pytest.param({"before": "9999-12-31T23:59:59-12:00"}, id="before-after-year-9999-in-utc"),
+            pytest.param({"search": "\x00"}, id="search-nul"),
+            pytest.param({"search": "tool\x00call"}, id="search-embedded-nul"),
+            pytest.param({"endpoint": "/v1/messages\x00"}, id="endpoint-nul"),
+            pytest.param({"session_id": "\x00sess"}, id="session-id-nul"),
+            pytest.param({"user_id": "user\x00"}, id="user-id-nul"),
+            pytest.param({"model": "claude\x00"}, id="model-nul"),
         ],
     )
     async def test_invalid_query_is_rejected_before_the_service_runs(self, client, service, params):
@@ -310,3 +316,60 @@ class TestListLogsQueryValidation:
         response = await client.get("/request-logs", params={"after": value, "before": value})
 
         assert response.status_code == 200
+
+    @pytest.mark.asyncio
+    async def test_text_filters_with_other_control_characters_reach_the_service(self, client, service):
+        text = "a\x01\x1f\x7f\ufffdé"
+        filters = ("search", "endpoint", "session_id", "user_id", "model")
+
+        response = await client.get("/request-logs", params=dict.fromkeys(filters, text))
+
+        assert response.status_code == 200
+        kwargs = service.await_args.kwargs
+        assert all(kwargs[name] == text for name in filters)
+
+    @pytest.mark.asyncio
+    async def test_nul_rejection_names_the_parameter_without_a_server_error(self, client, service):
+        response = await client.get("/request-logs", params={"search": "\x00"})
+
+        assert response.status_code == 422
+        [error] = response.json()["detail"]
+        assert error["loc"] == ["query", "search"]
+        assert "NUL" in error["msg"]
+
+
+class TestGetTransactionPathValidation:
+    """The transaction_id path parameter is validated by FastAPI before the service runs."""
+
+    @pytest.fixture
+    def service(self):
+        with patch(
+            "luthien_proxy.request_log.routes.get_transaction_logs",
+            new_callable=AsyncMock,
+            return_value=RequestLogDetailResponse(transaction_id="txn-1"),
+        ) as mock_service:
+            yield mock_service
+
+    @pytest.fixture
+    async def client(self, service):
+        app = FastAPI()
+        app.include_router(router)
+        app.dependency_overrides[verify_admin_token] = lambda: AUTH_TOKEN
+        app.dependency_overrides[get_db_pool] = lambda: MagicMock()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            yield client
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("path", ["/request-logs/%00", "/request-logs/txn%00-1"])
+    async def test_transaction_id_with_nul_is_rejected(self, client, service, path):
+        response = await client.get(path)
+
+        assert response.status_code == 422
+        service.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_transaction_id_without_nul_reaches_the_service(self, client, service):
+        response = await client.get("/request-logs/txn-1")
+
+        assert response.status_code == 200
+        assert service.await_args.args[1] == "txn-1"
