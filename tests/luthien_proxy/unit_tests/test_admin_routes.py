@@ -1788,6 +1788,31 @@ class TestInferenceProviderRoutes:
         assert exc.value.status_code == 400
 
     @pytest.mark.asyncio
+    async def test_put_inference_provider_bad_timeout_returns_400_with_the_reason(self):
+        from luthien_proxy.admin.routes import (
+            InferenceProviderRequest,
+            put_inference_provider,
+        )
+        from luthien_proxy.inference.registry import InvalidProviderConfigError
+
+        mock_registry = MagicMock()
+        mock_registry.put = AsyncMock(
+            side_effect=InvalidProviderConfigError("Provider 'p': timeout_seconds must be a positive, finite number")
+        )
+
+        request = InferenceProviderRequest(
+            name="p",
+            backend_type="claude_code",
+            credential_name=None,
+            default_model="m",
+            config={"timeout_seconds": 0},
+        )
+        with pytest.raises(HTTPException) as exc:
+            await put_inference_provider(body=request, _=AUTH_TOKEN, registry=mock_registry)
+        assert exc.value.status_code == 400
+        assert "timeout_seconds" in exc.value.detail
+
+    @pytest.mark.asyncio
     async def test_put_inference_provider_registry_error_returns_503(self):
         from luthien_proxy.admin.routes import (
             InferenceProviderRequest,

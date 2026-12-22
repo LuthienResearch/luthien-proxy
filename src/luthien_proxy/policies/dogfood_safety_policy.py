@@ -24,8 +24,9 @@ import re
 from typing import TYPE_CHECKING
 
 from anthropic.lib.streaming import MessageStreamEvent
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
+from luthien_proxy.policies.message_template import check_message_template
 from luthien_proxy.policy_core import (
     AnthropicHookPolicy,
     BasePolicy,
@@ -85,6 +86,11 @@ class DogfoodSafetyConfig(BaseModel):
         ),
         description="Message template. Variables: {command}, {pattern}",
     )
+
+    @field_validator("blocked_message")
+    @classmethod
+    def _check_blocked_message(cls, template: str) -> str:
+        return check_message_template(template, {"command": "rm -rf /", "pattern": "regex"})
 
 
 class DogfoodSafetyPolicy(BasePolicy, AnthropicHookPolicy):

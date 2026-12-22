@@ -21,6 +21,7 @@ from anthropic.types import (
     TextDelta,
     ToolUseBlock,
 )
+from pydantic import ValidationError
 from tests.luthien_proxy.fixtures.policy_context import make_policy_context
 from tests.luthien_proxy.unit_tests.policies.anthropic_event_builders import (
     block_stop,
@@ -802,3 +803,24 @@ class TestPolicyConfiguration:
         policy = _make_policy(judge_instructions=custom_instructions)
 
         assert policy._judge_instructions == custom_instructions
+
+
+class TestBlockedMessageTemplateValidation:
+    @pytest.mark.parametrize("template", ["Blocked {tool_name}: {reason}", "{tool_name.__class__}", "{probability:d}"])
+    def test_bad_template_fails_at_load(self, template):
+        with pytest.raises(ValidationError, match="blocked_message_template"):
+            ToolCallJudgePolicy(ToolCallJudgeConfig(blocked_message_template=template))
+
+    def test_bad_template_fails_at_load_from_a_dict_config(self):
+        with pytest.raises(ValidationError):
+            ToolCallJudgePolicy({"blocked_message_template": "{reason}"})  # type: ignore[arg-type]
+
+    def test_valid_custom_template_renders_at_block_time(self):
+        policy = ToolCallJudgePolicy(
+            ToolCallJudgeConfig(blocked_message_template="No {tool_name} ({probability:.0%}): {explanation}")
+        )
+        message = policy._format_blocked_message(
+            {"id": "t1", "name": "Bash", "arguments": '{"command": "rm -rf /"}'},
+            JudgeResult(probability=0.9, explanation="destructive", prompt=[], response_text=""),
+        )
+        assert message == "No Bash (90%): destructive"

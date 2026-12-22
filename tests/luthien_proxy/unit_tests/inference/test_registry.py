@@ -28,12 +28,14 @@ from luthien_proxy.inference.registry import (
     CredentialResolutionError,
     InferenceProviderRegistry,
     InferenceRegistryError,
+    InvalidProviderConfigError,
     MissingCredentialError,
     NullCredentialDirectApiProvider,
     NullCredentialError,
     ProviderNotFoundError,
     ProviderRecord,
     UnknownBackendTypeError,
+    _build_claude_code,
     _build_direct_api,
 )
 from luthien_proxy.utils.db import DatabasePool
@@ -447,3 +449,61 @@ async def test_config_roundtrip_preserves_nested_structure(
     listed = await registry.list()
     assert listed[0].config == nested
     assert json.dumps(listed[0].config, sort_keys=True) == json.dumps(nested, sort_keys=True)
+
+
+# --- timeout_seconds ---
+
+BAD_TIMEOUTS = [0, -5, "abc", None, True, float("nan"), float("inf"), 1e400, 10**400, [], {}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout", BAD_TIMEOUTS)
+async def test_put_rejects_unusable_timeout(registry: InferenceProviderRegistry, timeout: object) -> None:
+    with pytest.raises(InvalidProviderConfigError, match="timeout_seconds must be a positive, finite number"):
+        await registry.put(
+            ProviderRecord(
+                name="p",
+                backend_type="stub",
+                credential_name=None,
+                default_model="m",
+                config={"timeout_seconds": timeout},
+            )
+        )
+    assert await registry.list() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout", [120, 0.5, "90", 1e9])
+async def test_put_accepts_positive_finite_timeout(registry: InferenceProviderRegistry, timeout: object) -> None:
+    await registry.put(
+        ProviderRecord(
+            name="p", backend_type="stub", credential_name=None, default_model="m", config={"timeout_seconds": timeout}
+        )
+    )
+    assert [record.config["timeout_seconds"] for record in await registry.list()] == [timeout]
+
+
+@pytest.mark.parametrize("timeout", BAD_TIMEOUTS)
+def test_claude_code_provider_from_a_stored_bad_timeout_fails_with_a_clear_error(timeout: object) -> None:
+    record = ProviderRecord(
+        name="judge",
+        backend_type="claude_code",
+        credential_name="c",
+        default_model="m",
+        config={"timeout_seconds": timeout},
+    )
+    credential = Credential(value="tok", credential_type=CredentialType.AUTH_TOKEN, platform="anthropic")
+    with pytest.raises(InvalidProviderConfigError, match="'judge': timeout_seconds"):
+        _build_claude_code(record, credential)
+
+
+@pytest.mark.parametrize(
+    ("config", "expected"), [({}, 120.0), ({"timeout_seconds": "30"}, 30.0), ({"timeout_seconds": 7}, 7.0)]
+)
+def test_claude_code_provider_reads_the_timeout(config: dict, expected: float) -> None:
+    record = ProviderRecord(
+        name="judge", backend_type="claude_code", credential_name="c", default_model="m", config=config
+    )
+    credential = Credential(value="tok", credential_type=CredentialType.AUTH_TOKEN, platform="anthropic")
+    provider = _build_claude_code(record, credential)
+    assert provider._timeout_seconds == expected

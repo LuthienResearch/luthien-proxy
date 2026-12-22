@@ -15,6 +15,7 @@ from anthropic.types import (
     RawMessageDeltaEvent,
     ToolUseBlock,
 )
+from pydantic import ValidationError
 from tests.luthien_proxy.fixtures.policy_context import make_policy_context
 from tests.luthien_proxy.unit_tests.policies.anthropic_event_builders import message_delta
 
@@ -470,3 +471,14 @@ class TestStateCleanup:
         # Cleanup must remove a populated buffer (not just no-op on empty state).
         await policy.on_anthropic_streaming_policy_complete(policy_ctx)
         assert policy_ctx.pop_request_state(policy, AnthropicMessageBuilder) is None
+
+
+class TestBlockedMessageValidation:
+    @pytest.mark.parametrize("template", ["Blocked {command}: {reason}", "{command.__class__}", "{command[0]}"])
+    def test_bad_template_fails_at_load(self, template):
+        with pytest.raises(ValidationError, match="blocked_message"):
+            DogfoodSafetyConfig(blocked_message=template)
+
+    def test_valid_custom_template_is_used(self):
+        policy = DogfoodSafetyPolicy(DogfoodSafetyConfig(blocked_message="Stopped {command!r} ({pattern})"))
+        assert policy._format_blocked_message("docker compose down") == "Stopped 'docker compose down' (regex)"

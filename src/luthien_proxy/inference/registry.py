@@ -38,6 +38,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import time
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -50,7 +51,7 @@ from luthien_proxy.credentials.credential import (
     ServerCredentialNotFoundError,
 )
 from luthien_proxy.inference.base import InferenceError, InferenceProvider, InferenceProviderError, InferenceResult
-from luthien_proxy.inference.claude_code import ClaudeCodeProvider
+from luthien_proxy.inference.claude_code import DEFAULT_TIMEOUT_SECONDS, ClaudeCodeProvider
 from luthien_proxy.inference.direct_api import DirectApiProvider
 from luthien_proxy.utils.db import DatabasePool
 
@@ -90,6 +91,10 @@ class InferenceRegistryError(InferenceProviderError):
     inference failures don't need a separate branch for "registry said
     no".
     """
+
+
+class InvalidProviderConfigError(InferenceRegistryError):
+    """A provider record's `config` holds a value its backend can't use."""
 
 
 class UnknownBackendTypeError(InferenceRegistryError):
@@ -246,13 +251,26 @@ def _build_claude_code(record: ProviderRecord, credential: Any) -> InferenceProv
             f"Provider {record.name!r} (backend=claude_code) requires credential_name "
             "to be set — the claude CLI cannot authenticate without one."
         )
-    timeout = float(record.config.get("timeout_seconds", 120.0))
     return ClaudeCodeProvider(
         name=record.name,
         credential=credential,
         default_model=record.default_model,
-        timeout_seconds=timeout,
+        timeout_seconds=_timeout_seconds(record),
     )
+
+
+def _timeout_seconds(record: ProviderRecord) -> float:
+    """Read `config.timeout_seconds` as a positive, finite number of seconds (numeric strings accepted)."""
+    raw = record.config.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
+    try:
+        timeout = float(raw) if not isinstance(raw, bool) else math.nan
+    except (TypeError, ValueError, OverflowError):
+        timeout = math.nan
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise InvalidProviderConfigError(
+            f"Provider {record.name!r}: timeout_seconds must be a positive, finite number of seconds"
+        )
+    return timeout
 
 
 def _build_direct_api(record: ProviderRecord, credential: Any) -> InferenceProvider:
@@ -578,6 +596,8 @@ def _validate_record(record: ProviderRecord, factories: dict[str, ProviderFactor
         )
     if not record.default_model:
         raise InferenceRegistryError(f"Provider {record.name!r}: default_model must be non-empty")
+    if "timeout_seconds" in record.config:
+        _timeout_seconds(record)
 
 
 __all__ = [
@@ -585,6 +605,7 @@ __all__ = [
     "DEFAULT_BACKEND_FACTORIES",
     "InferenceProviderRegistry",
     "InferenceRegistryError",
+    "InvalidProviderConfigError",
     "MAX_CONFIG_JSON_BYTES",
     "MissingCredentialError",
     "NullCredentialDirectApiProvider",
