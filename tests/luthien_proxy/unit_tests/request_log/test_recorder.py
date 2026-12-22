@@ -468,13 +468,13 @@ class TestRequestLogRecorder:
         call_args = mock_conn.execute.call_args_list[0]
         args = call_args[0]
 
-        # Args: [sql, txn_id, session_id, user_id, direction, method, url, headers, body, ...]
+        # Args: [sql, id, txn_id, session_id, user_id, direction, method, url, headers, body, ...]
         # Headers should be JSON serialized
-        headers_arg = args[7]
+        headers_arg = args[8]
         assert headers_arg == json.dumps({"content-type": "application/json"})
 
         # Body should be JSON serialized
-        body_arg = args[8]
+        body_arg = args[9]
         assert body_arg == json.dumps({"nested": {"data": "structure"}})
 
     @pytest.mark.asyncio
@@ -502,10 +502,10 @@ class TestRequestLogRecorder:
         await recorder._write_logs()
 
         args = mock_conn.execute.call_args_list[0][0]
-        assert json.loads(args[7]) == {"x�request": "header", "_sanitized": {"nul_replaced": 1}}
-        assert json.loads(args[8]) == {"request": "body�", "_sanitized": {"nul_replaced": 1}}
-        assert json.loads(args[10]) == {"x�response": "header", "_sanitized": {"nul_replaced": 1}}
-        assert json.loads(args[11]) == {"response": "body�", "_sanitized": {"nul_replaced": 1}}
+        assert json.loads(args[8]) == {"x�request": "header", "_sanitized": {"nul_replaced": 1}}
+        assert json.loads(args[9]) == {"request": "body�", "_sanitized": {"nul_replaced": 1}}
+        assert json.loads(args[11]) == {"x�response": "header", "_sanitized": {"nul_replaced": 1}}
+        assert json.loads(args[12]) == {"response": "body�", "_sanitized": {"nul_replaced": 1}}
 
     @pytest.mark.asyncio
     async def test_write_logs_handles_none_json_fields(self) -> None:
@@ -532,7 +532,7 @@ class TestRequestLogRecorder:
 
         # Headers should be None (empty dict in record_inbound_request, but let's check)
         # Body should be None
-        body_arg = args[8]
+        body_arg = args[9]
         assert body_arg is None
 
     @pytest.mark.asyncio
@@ -676,20 +676,20 @@ class TestRequestLogRecorderIntegration:
         # Verify first call is inbound log
         inbound_call = mock_conn.execute.call_args_list[0]
         inbound_args = inbound_call[0]
-        assert inbound_args[4] == "inbound"  # direction
+        assert inbound_args[5] == "inbound"  # direction
 
         # Verify second call is outbound log
         outbound_call = mock_conn.execute.call_args_list[1]
         outbound_args = outbound_call[0]
-        assert outbound_args[4] == "outbound"  # direction
+        assert outbound_args[5] == "outbound"  # direction
 
         # Both should have same transaction_id
-        assert inbound_args[1] == "txn-456"
-        assert outbound_args[1] == "txn-456"
+        assert inbound_args[2] == "txn-456"
+        assert outbound_args[2] == "txn-456"
 
         # Outbound should inherit session_id from inbound
-        assert inbound_args[2] == "user-session-789"
-        assert outbound_args[2] == "user-session-789"
+        assert inbound_args[3] == "user-session-789"
+        assert outbound_args[3] == "user-session-789"
 
     def test_no_session_id_inbound_to_outbound_inheritance(self) -> None:
         """Verify outbound inherits None session_id if not set in inbound."""
@@ -893,3 +893,33 @@ class TestInsertLogRow:
 
         await _insert_log_row(conn, self._make_pending(), lambda b: None)
         conn.execute.assert_called_once()
+
+
+class TestRequestLogIdsOnSqlite:
+    """Rows written on SQLite get a distinct id (the column has no default there)."""
+
+    @pytest.mark.asyncio
+    async def test_each_row_gets_a_distinct_uuid(self) -> None:
+        import uuid
+
+        from luthien_proxy.utils.db import DatabasePool
+        from luthien_proxy.utils.migration_check import check_migrations
+
+        pool = DatabasePool("sqlite://:memory:")
+        await check_migrations(pool)
+        try:
+            recorder = RequestLogRecorder(pool, "txn-ids")
+            recorder.record_inbound_request(method="POST", url="http://x", headers={}, body={"a": 1})
+            recorder.record_inbound_response(status=200, body={"b": 2})
+            recorder.record_outbound_request(body={"c": 3}, url="http://upstream")
+            recorder.record_outbound_response(body={"d": 4}, status=200)
+            await recorder._write_logs()
+
+            async with pool.connection() as conn:
+                ids = [row["id"] for row in await conn.fetch("SELECT id FROM request_logs")]
+        finally:
+            await pool.close()
+
+        assert len(ids) == 2
+        assert len(set(ids)) == 2
+        assert all(uuid.UUID(str(i)) for i in ids)
