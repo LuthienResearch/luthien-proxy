@@ -383,6 +383,10 @@ class _AnthropicPolicyIO(AnthropicPolicyIOProtocol):
         return _stream()
 
 
+def _str_or_empty(value: object) -> str:
+    return value if isinstance(value, str) else ""
+
+
 def _reconstruct_response_from_stream_events(
     events: list[MessageStreamEvent],
 ) -> AnthropicResponse | None:
@@ -423,12 +427,17 @@ def _reconstruct_response_from_stream_events(
             idx: int = event.index  # type: ignore[union-attr]
             cb = event.content_block  # type: ignore[union-attr]
             if cb.type == "text":
-                blocks_by_index[idx] = {"type": "text", "text": ""}
+                blocks_by_index[idx] = {"type": "text", "text": _str_or_empty(cb.text)}
             elif cb.type == "tool_use":
-                blocks_by_index[idx] = {"type": "tool_use", "id": cb.id, "name": cb.name, "input": {}}
+                start_input = cb.input if isinstance(cb.input, dict) else {}
+                blocks_by_index[idx] = {"type": "tool_use", "id": cb.id, "name": cb.name, "input": start_input}
                 json_bufs[idx] = ""
             elif cb.type == "thinking":
-                blocks_by_index[idx] = {"type": "thinking", "thinking": "", "signature": ""}
+                blocks_by_index[idx] = {
+                    "type": "thinking",
+                    "thinking": _str_or_empty(cb.thinking),
+                    "signature": _str_or_empty(cb.signature),
+                }
             elif cb.type == "redacted_thinking":
                 # Opaque server-encrypted payload; kept verbatim because dropping it
                 # loses the only record that a reasoning block was present at all.
@@ -450,12 +459,12 @@ def _reconstruct_response_from_stream_events(
 
         elif t == "content_block_stop":
             idx = event.index  # type: ignore[union-attr]
-            if idx in json_bufs and idx in blocks_by_index:
+            json_buf = json_bufs.pop(idx, "")
+            if json_buf and idx in blocks_by_index:
                 try:
-                    blocks_by_index[idx]["input"] = json.loads(json_bufs[idx])
+                    blocks_by_index[idx]["input"] = json.loads(json_buf)
                 except (json.JSONDecodeError, ValueError) as e:
                     logger.warning(f"Failed to parse tool input JSON for block {idx}: {repr(e)}")
-                del json_bufs[idx]
 
         elif t == "message_delta":
             delta = event.delta  # type: ignore[union-attr]
