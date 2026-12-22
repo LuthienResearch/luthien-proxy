@@ -18,11 +18,32 @@ fi
 
 echo "🔄 Running database migrations from $MIGRATIONS_SQL_DIR..."
 
-# Wait for database to be ready
-until pg_isready -h "$PGHOST" -U "$PGUSER" -d "$PGDATABASE"; do
-  echo "⏳ Waiting for database..."
-  sleep 2
-done
+DATABASE_WAIT_SECONDS=60
+
+show_connection_error() {
+    PGCONNECT_TIMEOUT="${PGCONNECT_TIMEOUT:-10}" psql -w -h "$PGHOST" -U "$PGUSER" -d "$PGDATABASE" -c 'SELECT 1' > /dev/null || true
+}
+
+wait_for_database() {
+    deadline=$(( $(date +%s) + DATABASE_WAIT_SECONDS ))
+    until pg_isready -h "$PGHOST" -U "$PGUSER" -d "$PGDATABASE"; do
+        status=$?
+        if [ "$status" -eq 3 ]; then
+            echo "❌ Can't try to reach the database: the connection settings are invalid" >&2
+            show_connection_error
+            exit 1
+        fi
+        if [ "$(date +%s)" -ge "$deadline" ]; then
+            echo "❌ Database still not ready after ${DATABASE_WAIT_SECONDS}s" >&2
+            show_connection_error
+            exit 1
+        fi
+        echo "⏳ Waiting for database..."
+        sleep 2
+    done
+}
+
+wait_for_database
 
 echo "✅ Database is ready"
 
