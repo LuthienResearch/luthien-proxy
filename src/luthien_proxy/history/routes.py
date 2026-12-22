@@ -26,6 +26,7 @@ from luthien_proxy.utils.constants import (
     SQL_BIGINT_MAX,
 )
 from luthien_proxy.utils.db import DatabasePool
+from luthien_proxy.utils.nul_free import NulFreeStr
 
 from . import user_labels as user_labels_service
 from .models import SessionDetail, SessionListResponse, SessionSearchParams
@@ -35,7 +36,7 @@ from .service import export_session_jsonl, export_session_markdown, fetch_sessio
 class UserLabelRequest(BaseModel):
     """Request body for assigning a display name to a user_id."""
 
-    display_name: str = Field(
+    display_name: NulFreeStr = Field(
         ...,
         max_length=user_labels_service.MAX_DISPLAY_NAME_LENGTH,
         description="Human-readable display name for the user",
@@ -89,14 +90,14 @@ async def list_sessions(
         le=SQL_BIGINT_MAX,
         description="Number of sessions to skip for pagination",
     ),
-    user_id: str | None = Query(
+    user_id: NulFreeStr | None = Query(
         default=None,
         description=(
             "Filter by exact user_id. Matches the user_id extracted from "
             "X-Luthien-User-Id header (when TRUST_USER_ID_HEADER=true) or JWT sub claim."
         ),
     ),
-    model: str | None = Query(
+    model: NulFreeStr | None = Query(
         default=None,
         description="Filter to sessions that used this exact model (matches final_model on any turn).",
     ),
@@ -114,7 +115,7 @@ async def list_sessions(
             "(e.g. 2026-04-30T23:59:59)."
         ),
     ),
-    q: str | None = Query(
+    q: NulFreeStr | None = Query(
         default=None,
         description=(
             "Full-text content search over conversation text (porter-stemmed, "
@@ -176,7 +177,7 @@ async def list_user_labels(
 
 @api_router.put("/user-labels/{user_id}")
 async def set_user_label(
-    user_id: str,
+    user_id: NulFreeStr,
     body: UserLabelRequest,
     _: str = Depends(verify_admin_token),
     db_pool: DatabasePool = Depends(get_db_pool),
@@ -191,7 +192,7 @@ async def set_user_label(
 
 @api_router.delete("/user-labels/{user_id}")
 async def delete_user_label(
-    user_id: str,
+    user_id: NulFreeStr,
     _: str = Depends(verify_admin_token),
     db_pool: DatabasePool = Depends(get_db_pool),
 ) -> dict[str, bool]:
@@ -202,7 +203,7 @@ async def delete_user_label(
 
 @api_router.get("/sessions/{session_id}", response_model=SessionDetail)
 async def get_session(
-    session_id: str,
+    session_id: NulFreeStr,
     _: str = Depends(verify_admin_token),
     db_pool: DatabasePool = Depends(get_db_pool),
 ) -> SessionDetail:
@@ -230,7 +231,7 @@ def _attachment_disposition(session_id: str, extension: str) -> str:
 
 @api_router.get("/sessions/{session_id}/export")
 async def export_session(
-    session_id: str,
+    session_id: NulFreeStr,
     _: str = Depends(verify_admin_token),
     db_pool: DatabasePool = Depends(get_db_pool),
 ) -> PlainTextResponse:
@@ -256,7 +257,7 @@ async def export_session(
 
 @api_router.get("/sessions/{session_id}/export/jsonl")
 async def export_session_jsonl_endpoint(
-    session_id: str,
+    session_id: NulFreeStr,
     _: str = Depends(verify_admin_token),
     db_pool: DatabasePool = Depends(get_db_pool),
 ) -> PlainTextResponse:

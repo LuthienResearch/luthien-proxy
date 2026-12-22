@@ -22,6 +22,7 @@ from luthien_proxy.auth import verify_admin_token
 from luthien_proxy.dependencies import get_db_pool
 from luthien_proxy.settings import client_error_detail
 from luthien_proxy.utils.constants import DEBUG_CALLS_DEFAULT_LIMIT, DEBUG_CALLS_MAX_LIMIT
+from luthien_proxy.utils.nul_free import NulFreeStr
 
 from .models import CallDiffResponse, CallEventsResponse, CallListResponse
 from .service import fetch_call_diff, fetch_call_events, fetch_recent_calls
@@ -36,7 +37,7 @@ router = APIRouter(prefix="/api/debug", tags=["debug"])
 
 @router.get("/calls/{call_id}", response_model=CallEventsResponse)
 async def get_call_events(
-    call_id: str,
+    call_id: NulFreeStr,
     _: str = Depends(verify_admin_token),
     db_pool: db.DatabasePool | None = Depends(get_db_pool),
 ) -> CallEventsResponse:
@@ -67,7 +68,7 @@ async def get_call_events(
 
 @router.get("/calls/{call_id}/diff", response_model=CallDiffResponse)
 async def get_call_diff(
-    call_id: str,
+    call_id: NulFreeStr,
     _: str = Depends(verify_admin_token),
     db_pool: db.DatabasePool | None = Depends(get_db_pool),
 ) -> CallDiffResponse:

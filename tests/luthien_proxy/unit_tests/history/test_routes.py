@@ -508,3 +508,61 @@ class TestListOffsetBounds:
 
         assert response.status_code == 200
         assert response.json()[key] == []
+
+
+class TestUnstorableCharactersRejected:
+    """Text the database can't store is refused with 422 before it reaches a query."""
+
+    @pytest.fixture
+    async def client(self):
+        pool = DatabasePool("sqlite://:memory:")
+        await check_migrations(pool)
+        app = FastAPI()
+        app.include_router(api_router)
+        app.dependency_overrides[verify_admin_token] = lambda: AUTH_TOKEN
+        app.dependency_overrides[get_db_pool] = lambda: pool
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            yield client
+        await pool.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("param", ["user_id", "model", "q"])
+    async def test_session_list_filter_with_nul(self, client, param):
+        response = await client.get("/api/history/sessions", params={param: "a\x00b"})
+
+        assert response.status_code == 422
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("method", "path"),
+        [
+            ("GET", "/api/history/sessions/a%00b"),
+            ("GET", "/api/history/sessions/a%00b/export"),
+            ("GET", "/api/history/sessions/a%00b/export/jsonl"),
+            ("DELETE", "/api/history/user-labels/a%00b"),
+        ],
+    )
+    async def test_id_in_path_with_nul(self, client, method, path):
+        response = await client.request(method, path)
+
+        assert response.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_user_label_user_id_with_nul(self, client):
+        response = await client.put("/api/history/user-labels/a%00b", json={"display_name": "Alice"})
+
+        assert response.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_user_label_display_name_with_nul(self, client):
+        response = await client.put("/api/history/user-labels/alice", json={"display_name": "Al\x00ice"})
+
+        assert response.status_code == 422
+        assert (await client.get("/api/history/user-labels")).json() == {"labels": {}}
+
+    @pytest.mark.asyncio
+    async def test_user_label_with_non_ascii_display_name_is_stored(self, client):
+        response = await client.put("/api/history/user-labels/zoë", json={"display_name": "Zoë 😀"})
+
+        assert response.status_code == 200
+        assert (await client.get("/api/history/user-labels")).json() == {"labels": {"zoë": "Zoë 😀"}}
