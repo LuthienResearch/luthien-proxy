@@ -4,7 +4,7 @@ from dataclasses import replace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from tests.constants import DEFAULT_TEST_MODEL
 
@@ -753,11 +753,13 @@ class TestRateLimitingRouteIntegration:
     def rate_limited_app(self):
         from luthien_proxy.dependencies import Dependencies
         from luthien_proxy.gateway_routes import router
+        from luthien_proxy.main import http_exception_handler
         from luthien_proxy.policy_core import AnthropicExecutionInterface
         from luthien_proxy.rate_limit import TokenBucketRateLimiter
 
         app = FastAPI()
         app.include_router(router)
+        app.add_exception_handler(HTTPException, http_exception_handler)
 
         mock_policy_manager = MagicMock()
         mock_policy = MagicMock()
@@ -791,7 +793,8 @@ class TestRateLimitingRouteIntegration:
         app.state.dependencies = deps
         return app
 
-    def test_rate_limited_request_returns_429_with_headers(self, rate_limited_app):
+    @pytest.mark.parametrize("path", ["/v1/messages", "/v1/messages/count_tokens"])
+    def test_rate_limited_request_returns_429_with_headers(self, rate_limited_app, path):
         from tests.constants import DEFAULT_TEST_MODEL
 
         with (
@@ -806,15 +809,19 @@ class TestRateLimitingRouteIntegration:
                 "max_tokens": 10,
             }
             headers = {"Authorization": "Bearer test-proxy-key"}
-            response1 = client.post("/v1/messages", json=payload, headers=headers)
-            assert response1.status_code == 200
+            first_response = client.post("/v1/messages", json=payload, headers=headers)
+            response = client.post(path, json=payload, headers=headers)
 
-            response2 = client.post("/v1/messages", json=payload, headers=headers)
-            assert response2.status_code == 429
-            assert "Retry-After" in response2.headers
-            assert "x-ratelimit-limit" in response2.headers
-            assert "x-ratelimit-remaining" in response2.headers
-            assert "x-ratelimit-reset" in response2.headers
+        assert first_response.status_code == 200
+        assert response.status_code == 429
+        assert response.json() == {
+            "type": "error",
+            "error": {"type": "rate_limit_error", "message": "Rate limit exceeded"},
+        }
+        assert response.headers["retry-after"] == "1"
+        assert response.headers["x-ratelimit-limit"] == "60"
+        assert response.headers["x-ratelimit-remaining"] == "0"
+        assert response.headers["x-ratelimit-reset"].isdigit()
 
     def test_rate_limit_short_circuits_before_process_anthropic_request(self, rate_limited_app):
         from tests.constants import DEFAULT_TEST_MODEL
