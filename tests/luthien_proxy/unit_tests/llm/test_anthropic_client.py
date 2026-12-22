@@ -1,7 +1,9 @@
 """Unit tests for AnthropicClient."""
 
+import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import anthropic
 import httpx
 import pytest
 from anthropic.types import (
@@ -24,6 +26,7 @@ from luthien_proxy.llm.anthropic_client import (
     GATEWAY_HOP_HEADER,
     GATEWAY_INSTANCE_ID,
     AnthropicClient,
+    AnthropicUpstreamResponseError,
     AnthropicUpstreamTransportError,
 )
 from luthien_proxy.llm.types.anthropic import AnthropicRequest
@@ -526,7 +529,7 @@ class TestAnthropicClientTransportErrorWrapping:
     async def test_complete_does_not_wrap_non_transport_errors(self, sample_request: AnthropicRequest):
         """A non-network error from the SDK call must propagate unwrapped —
         only httpx.TransportError gets the upstream-boundary treatment."""
-        sdk_error = ValueError("unexpected SDK shape")
+        sdk_error = RuntimeError("unexpected SDK shape")
         mock_stream = MagicMock()
         mock_stream.__aenter__ = AsyncMock(return_value=mock_stream)
         mock_stream.__aexit__ = AsyncMock(return_value=None)
@@ -537,5 +540,70 @@ class TestAnthropicClientTransportErrorWrapping:
         mock_async_client.messages.stream = MagicMock(return_value=mock_stream)
         client._client = mock_async_client
 
-        with pytest.raises(ValueError):
+        with pytest.raises(RuntimeError) as exc_info:
             await client.complete(sample_request)
+
+        assert exc_info.value is sdk_error
+
+
+def _sse(event_type: str, data: dict) -> str:
+    return f"event: {event_type}\ndata: {json.dumps(data)}\n\n"
+
+
+class TestAnthropicClientUnparsableResponse:
+    """complete() turns a response the SDK can't assemble into AnthropicUpstreamResponseError."""
+
+    @pytest.mark.asyncio
+    async def test_tool_input_with_lone_surrogate_escape(self, sample_request: AnthropicRequest):
+        """The SDK's JSON parser rejects a lone surrogate escape in tool input; Python's json accepts it."""
+        body = "".join(
+            [
+                _sse(
+                    "message_start",
+                    {
+                        "type": "message_start",
+                        "message": {
+                            "id": "msg_1",
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [],
+                            "model": DEFAULT_TEST_MODEL,
+                            "stop_reason": None,
+                            "stop_sequence": None,
+                            "usage": {"input_tokens": 1, "output_tokens": 0},
+                        },
+                    },
+                ),
+                _sse(
+                    "content_block_start",
+                    {
+                        "type": "content_block_start",
+                        "index": 0,
+                        "content_block": {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {}},
+                    },
+                ),
+                _sse(
+                    "content_block_delta",
+                    {
+                        "type": "content_block_delta",
+                        "index": 0,
+                        "delta": {"type": "input_json_delta", "partial_json": '{"path": "a\\ud800b"}'},
+                    },
+                ),
+                _sse("content_block_stop", {"type": "content_block_stop", "index": 0}),
+                _sse("message_stop", {"type": "message_stop"}),
+            ]
+        )
+        transport = httpx.MockTransport(
+            lambda request: httpx.Response(200, headers={"content-type": "text/event-stream"}, text=body)
+        )
+        client = AnthropicClient(api_key="test-key")
+        client._client = anthropic.AsyncAnthropic(
+            api_key="test-key", base_url="http://upstream.test", http_client=httpx.AsyncClient(transport=transport)
+        )
+
+        with pytest.raises(AnthropicUpstreamResponseError) as exc_info:
+            await client.complete(sample_request)
+
+        assert isinstance(exc_info.value, ValueError)
+        assert "surrogate" in str(exc_info.value) or "hex escape" in str(exc_info.value)

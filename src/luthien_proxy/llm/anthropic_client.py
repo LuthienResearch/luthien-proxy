@@ -30,6 +30,17 @@ class AnthropicUpstreamTransportError(Exception):
     """
 
 
+class AnthropicUpstreamResponseError(ValueError):
+    """The upstream's streamed response could not be assembled into a message.
+
+    Raised by `AnthropicClient.complete` in place of the `ValueError` the
+    Anthropic SDK raises when it cannot parse what the upstream sent, such as
+    tool input containing a lone surrogate escape, which the SDK's JSON parser
+    rejects. It stays a `ValueError` so callers that already treat a malformed
+    response that way keep working.
+    """
+
+
 class AnthropicClient:
     """Client wrapper for Anthropic SDK.
 
@@ -197,6 +208,8 @@ class AnthropicClient:
                     message = await stream.get_final_message()
             except httpx.TransportError as e:
                 raise AnthropicUpstreamTransportError(str(e)) from e
+            except ValueError as e:
+                raise AnthropicUpstreamResponseError(str(e)) from e
             return self._message_to_response(message)
 
     async def stream(
@@ -236,4 +249,10 @@ def _with_gateway_hop(extra_headers: dict[str, str] | None) -> dict[str, str]:
     return {**(extra_headers or {}), GATEWAY_HOP_HEADER: GATEWAY_INSTANCE_ID}
 
 
-__all__ = ["GATEWAY_HOP_HEADER", "GATEWAY_INSTANCE_ID", "AnthropicClient", "AnthropicUpstreamTransportError"]
+__all__ = [
+    "GATEWAY_HOP_HEADER",
+    "GATEWAY_INSTANCE_ID",
+    "AnthropicClient",
+    "AnthropicUpstreamResponseError",
+    "AnthropicUpstreamTransportError",
+]

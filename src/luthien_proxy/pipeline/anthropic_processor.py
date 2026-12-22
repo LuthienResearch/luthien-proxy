@@ -42,7 +42,11 @@ from luthien_proxy.credential_manager import CredentialManager
 from luthien_proxy.credentials import Credential, CredentialError
 from luthien_proxy.exceptions import BackendAPIError
 from luthien_proxy.inference.registry import InferenceProviderRegistry
-from luthien_proxy.llm.anthropic_client import AnthropicClient, AnthropicUpstreamTransportError
+from luthien_proxy.llm.anthropic_client import (
+    AnthropicClient,
+    AnthropicUpstreamResponseError,
+    AnthropicUpstreamTransportError,
+)
 from luthien_proxy.llm.types.anthropic import (
     AnthropicContentBlock,
     AnthropicRequest,
@@ -1547,6 +1551,15 @@ def _handle_anthropic_error(e: Exception, call_id: str) -> None:
             status_code=502,
             message=client_error_detail(str(e), "An error occurred while connecting to the API."),
             error_type="api_connection_error",
+            client_format=ClientFormat.ANTHROPIC,
+            provider="anthropic",
+        ) from e
+    elif isinstance(e, AnthropicUpstreamResponseError):
+        logger.warning(f"[{call_id}] Anthropic upstream response could not be parsed: {repr(e)}")
+        raise BackendAPIError(
+            status_code=502,
+            message=client_error_detail(str(e), "The backend sent a response the proxy could not parse."),
+            error_type="api_error",
             client_format=ClientFormat.ANTHROPIC,
             provider="anthropic",
         ) from e
