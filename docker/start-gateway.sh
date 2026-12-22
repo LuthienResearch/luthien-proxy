@@ -48,7 +48,7 @@ fi
 
 # PaaS platforms (Railway, Heroku, Render) inject PORT at runtime.
 # The app reads GATEWAY_PORT. Bridge here so deploys work without manual config.
-export GATEWAY_PORT="${GATEWAY_PORT:-$PORT}"
+export GATEWAY_PORT="${GATEWAY_PORT:-${PORT:-8000}}"
 
 # Start the gateway (--no-dev: don't install dev deps, which fail without .git)
 exec uv run --no-dev python -m luthien_proxy.main
