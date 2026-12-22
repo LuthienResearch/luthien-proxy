@@ -1,5 +1,6 @@
 """Anthropic SDK client wrapper for making API calls."""
 
+import secrets
 from collections.abc import AsyncIterator
 
 import anthropic
@@ -11,6 +12,9 @@ from opentelemetry import trace
 from luthien_proxy.llm.types.anthropic import AnthropicRequest, AnthropicResponse, build_usage
 
 tracer = trace.get_tracer(__name__)
+
+GATEWAY_HOP_HEADER = "x-luthien-gateway-id"
+GATEWAY_INSTANCE_ID = secrets.token_hex(16)
 
 
 class AnthropicUpstreamTransportError(Exception):
@@ -187,8 +191,7 @@ class AnthropicClient:
             span.set_attribute("llm.stream", False)
 
             kwargs = self._prepare_request_kwargs(request)
-            if extra_headers:
-                kwargs["extra_headers"] = extra_headers
+            kwargs["extra_headers"] = _with_gateway_hop(extra_headers)
             try:
                 async with self._client.messages.stream(**kwargs) as stream:
                     message = await stream.get_final_message()
@@ -218,8 +221,7 @@ class AnthropicClient:
             span.set_attribute("llm.stream", True)
 
             kwargs = self._prepare_request_kwargs(request)
-            if extra_headers:
-                kwargs["extra_headers"] = extra_headers
+            kwargs["extra_headers"] = _with_gateway_hop(extra_headers)
             try:
                 stream = await self._client.messages.create(**kwargs, stream=True)
                 async with stream:
@@ -229,4 +231,9 @@ class AnthropicClient:
                 raise AnthropicUpstreamTransportError(str(e)) from e
 
 
-__all__ = ["AnthropicClient", "AnthropicUpstreamTransportError"]
+def _with_gateway_hop(extra_headers: dict[str, str] | None) -> dict[str, str]:
+    """Mark the upstream call as sent by this gateway process, so a call that comes back to it can be refused."""
+    return {**(extra_headers or {}), GATEWAY_HOP_HEADER: GATEWAY_INSTANCE_ID}
+
+
+__all__ = ["GATEWAY_HOP_HEADER", "GATEWAY_INSTANCE_ID", "AnthropicClient", "AnthropicUpstreamTransportError"]
