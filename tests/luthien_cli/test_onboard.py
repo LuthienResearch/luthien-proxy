@@ -2,6 +2,7 @@
 
 import os
 import socket
+from contextlib import ExitStack
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -140,6 +141,56 @@ def test_onboard_local_full_flow(tmp_path):
     assert "sqlite:///" in env_content
     assert "ADMIN_API_KEY=" in env_content
     assert "CLIENT_API_KEY" not in env_content
+
+
+def _onboard_local_patches(config_path, repo_path):
+    return (
+        patch("luthien_cli.commands.onboard.DEFAULT_CONFIG_PATH", config_path),
+        patch("luthien_cli.commands.onboard.ensure_gateway_venv", return_value=str(repo_path)),
+        patch("luthien_cli.commands.onboard.stop_gateway"),
+        patch("luthien_cli.commands.onboard.start_gateway", return_value=12345),
+        patch("luthien_cli.commands.onboard.wait_for_healthy", return_value=True),
+        patch("luthien_cli.commands.onboard.find_free_port", return_value=8000),
+        patch("luthien_cli.commands.onboard.webbrowser.open"),
+        patch("luthien_cli.commands.claude._exec_claude"),
+    )
+
+
+def test_onboard_yes_moves_a_broken_config_aside_and_continues(tmp_path):
+    config_path = tmp_path / "config.toml"
+    config_path.write_text('[gateway]\nadmin_key = "unterminated\n')
+    repo_path = tmp_path / "managed-repo"
+    (repo_path / "config").mkdir(parents=True)
+
+    with ExitStack() as stack:
+        for context in _onboard_local_patches(config_path, repo_path):
+            stack.enter_context(context)
+        result = CliRunner().invoke(cli, ["onboard", "-y"], input="n\nq\n")
+
+    assert result.exit_code == 0, result.output
+    assert "is not valid TOML" in " ".join(result.output.split())
+    assert 'mode = "local"' in config_path.read_text()
+    [backup] = tmp_path.glob("config.toml.broken-*")
+    assert "unterminated" in backup.read_text()
+
+
+def test_onboard_declining_to_move_a_broken_config_changes_nothing(tmp_path):
+    config_path = tmp_path / "config.toml"
+    broken = '[gateway]\nadmin_key = "unterminated\n'
+    config_path.write_text(broken)
+    repo_path = tmp_path / "managed-repo"
+    (repo_path / "config").mkdir(parents=True)
+
+    with ExitStack() as stack:
+        for context in _onboard_local_patches(config_path, repo_path):
+            stack.enter_context(context)
+        start_gateway = stack.enter_context(patch("luthien_cli.commands.onboard.start_gateway"))
+        result = CliRunner().invoke(cli, ["onboard"], input="y\nn\n")
+
+    assert result.exit_code == 1
+    assert config_path.read_text() == broken
+    assert not list(tmp_path.glob("config.toml.broken-*"))
+    start_gateway.assert_not_called()
 
 
 def test_onboard_docker_full_flow(tmp_path):

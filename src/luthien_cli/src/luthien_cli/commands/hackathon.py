@@ -15,7 +15,7 @@ from rich.console import Console
 from rich.panel import Panel
 
 from luthien_cli.commands.up import wait_for_healthy
-from luthien_cli.config import DEFAULT_CONFIG_PATH, load_config, save_config
+from luthien_cli.config import DEFAULT_CONFIG_PATH, load_config_or_start_fresh, save_config
 from luthien_cli.local_process import find_free_port, stop_gateway
 
 DEFAULT_CLONE_PATH = Path.home() / "luthien-proxy"
@@ -482,6 +482,8 @@ def hackathon(path: str, proxy_ref: str | None, yes: bool) -> None:
             console.print("\n[dim]Cancelled.[/dim]")
             return
 
+    config = load_config_or_start_fresh(console, yes, DEFAULT_CONFIG_PATH)
+
     # 1. Clone/fork
     if not _clone_repo(console, clone_path):
         raise SystemExit(1)
@@ -525,7 +527,6 @@ def hackathon(path: str, proxy_ref: str | None, yes: bool) -> None:
     console.print(f"[dim]Gateway started (PID {pid})[/dim]")
 
     # 6. Save CLI config
-    config = load_config(DEFAULT_CONFIG_PATH)
     config.gateway_url = gateway_url
     config.api_key = None
     config.admin_key = admin_key
