@@ -2998,8 +2998,12 @@ class TestStreamingWebhookGate:
         kwargs = webhook.fire_and_forget.call_args.kwargs
         assert kwargs["success"] is False
         assert kwargs["http_status"] == 503
-        recorder.record_inbound_response.assert_called_once_with(status=503)
-        recorder.record_outbound_response.assert_called_once_with(status=503)
+        recorder.record_inbound_response.assert_called_once_with(
+            status=503, error="An error occurred while connecting to the API."
+        )
+        recorder.record_outbound_response.assert_called_once_with(
+            status=503, error="An error occurred while connecting to the API."
+        )
 
     @pytest.mark.asyncio
     async def test_empty_stream_fires_with_success_false_500(self):
@@ -3032,6 +3036,31 @@ class TestStreamingWebhookGate:
         kwargs = webhook.fire_and_forget.call_args.kwargs
         assert kwargs["success"] is False
         assert kwargs["http_status"] == 500
+
+    @pytest.mark.asyncio
+    async def test_empty_stream_is_recorded_with_the_error_the_client_got(self):
+        from luthien_proxy.pipeline.anthropic_processor import _handle_execution_streaming
+
+        async def emissions():
+            return
+            yield
+
+        io, span, ctx, recorder, emitter = self._make_deps()
+        response = await _handle_execution_streaming(
+            emissions=emissions(),
+            io=io,
+            call_id="call-empty-log",
+            root_span=span,
+            policy_ctx=ctx,
+            request_log_recorder=recorder,
+            emitter=emitter,
+            request_start_time=0.0,
+        )
+        chunks = await self._drain(response)
+
+        error = recorder.record_inbound_response.call_args.kwargs["error"]
+        assert recorder.record_inbound_response.call_args.kwargs["status"] == 500
+        assert error and error in b"".join(chunks).decode()
 
     @pytest.mark.asyncio
     async def test_client_disconnect_after_emission_does_not_fire(self):
@@ -3393,6 +3422,104 @@ class TestNonStreamingWebhookErrorPath:
         # Usage is empty on the error path (we never got a response).
         assert kwargs["input_tokens"] == 0
         assert kwargs["output_tokens"] == 0
+
+
+class TestNonStreamingRequestLogOnFailure:
+    """A non-streaming call that fails is still written to the request log, with what the client was told."""
+
+    @staticmethod
+    async def _run(emissions, recorder):
+        from luthien_proxy.pipeline.anthropic_processor import _handle_execution_non_streaming
+
+        io, ctx, _, emitter = TestNonStreamingWebhookErrorPath._make_deps()
+        return await _handle_execution_non_streaming(
+            emissions=emissions,
+            io=io,
+            emitter=emitter,
+            policy_ctx=ctx,
+            call_id="call-log",
+            request_log_recorder=recorder,
+            request_start_time=0.0,
+        )
+
+    @pytest.mark.asyncio
+    async def test_upstream_error_is_recorded_with_its_status_and_message(self):
+        async def emissions():
+            response = HttpxResponse(400, request=HttpxRequest("POST", "https://api.anthropic.com/v1/messages"))
+            raise AnthropicStatusError(message="max_tokens is too large", response=response, body=None)
+            yield
+
+        recorder = MagicMock()
+        with pytest.raises(BackendAPIError):
+            await self._run(emissions(), recorder)
+
+        recorder.record_inbound_response.assert_called_once_with(status=400, error="max_tokens is too large")
+        recorder.record_outbound_response.assert_called_once_with(status=400, error="max_tokens is too large")
+        recorder.flush.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_policy_error_is_recorded_with_the_generic_message(self):
+        async def emissions():
+            raise RuntimeError("secret internal detail")
+            yield
+
+        recorder = MagicMock()
+        with pytest.raises(BackendAPIError):
+            await self._run(emissions(), recorder)
+
+        status = recorder.record_inbound_response.call_args.kwargs["status"]
+        error = recorder.record_inbound_response.call_args.kwargs["error"]
+        assert status == 500
+        assert "secret internal detail" not in error
+        recorder.flush.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_client_disconnect_is_recorded_as_499_without_error_text(self):
+        async def emissions():
+            raise asyncio.CancelledError()
+            yield
+
+        recorder = MagicMock()
+        with pytest.raises(asyncio.CancelledError):
+            await self._run(emissions(), recorder)
+
+        recorder.record_inbound_response.assert_called_once_with(status=499, error=None)
+        recorder.flush.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_successful_call_is_recorded_once(self):
+        response_obj: AnthropicResponse = {
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "content": [],
+            "model": "claude-test",
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "usage": build_usage(input_tokens=1, output_tokens=1),
+        }
+
+        async def emissions():
+            yield response_obj
+
+        recorder = MagicMock()
+        await self._run(emissions(), recorder)
+
+        recorder.flush.assert_called_once()
+        assert recorder.record_inbound_response.call_args.kwargs["status"] == 200
+
+    @pytest.mark.asyncio
+    async def test_recorder_failure_does_not_hide_the_original_error(self):
+        async def emissions():
+            raise RuntimeError("policy boom")
+            yield
+
+        recorder = MagicMock()
+        recorder.flush = MagicMock(side_effect=RuntimeError("recorder torn down"))
+        with pytest.raises(BackendAPIError) as exc:
+            await self._run(emissions(), recorder)
+
+        assert exc.value.status_code == 500
 
 
 class TestWebhookFireIsolation:
