@@ -48,9 +48,12 @@ echo "==> PostgreSQL is ready."
 # ── Redis ─────────────────────────────────────────────────────────
 REDIS_DATA="/data"
 mkdir -p "$REDIS_DATA"
+chown -R redis:redis "$REDIS_DATA"
+chmod 700 "$REDIS_DATA"
 
 echo "==> Starting Redis..."
-redis-server --daemonize yes \
+setpriv --reuid=redis --regid=redis --init-groups --no-new-privs \
+    redis-server --daemonize yes \
     --dir "$REDIS_DATA" \
     --save 60 1 \
     --appendonly yes
@@ -81,6 +84,7 @@ export REDIS_URL="redis://127.0.0.1:6379"
 export GATEWAY_PORT="${GATEWAY_PORT:-${PORT:-8000}}"
 
 echo "==> Starting Luthien gateway on port ${GATEWAY_PORT}..."
-uv run python -m luthien_proxy.main &
+HOME=/home/luthien setpriv --reuid=luthien --regid=luthien --init-groups --no-new-privs \
+    uv run --frozen --no-dev --no-sync python -m luthien_proxy.main &
 GATEWAY_PID=$!
 wait $GATEWAY_PID
