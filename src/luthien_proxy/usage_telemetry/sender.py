@@ -2,6 +2,8 @@
 
 Snapshots the collector every interval and POSTs the rollup to the
 configured endpoint. Failures are logged and discarded — no retry storms.
+The enabled setting is re-read before every send, so turning telemetry off
+or on at runtime takes effect without a restart.
 """
 
 from __future__ import annotations
@@ -9,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import platform
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from importlib.metadata import version as pkg_version
 from typing import Any
@@ -55,20 +58,24 @@ class TelemetrySender:
     def __init__(
         self,
         *,
-        config: TelemetryConfig,
+        resolve_config: Callable[[], Awaitable[TelemetryConfig]],
         collector: UsageCollector,
         endpoint: str,
         interval_seconds: int = 300,
     ) -> None:
-        """Initialize sender with config, collector, and endpoint."""
-        self._config = config
+        """Initialize sender with a config resolver, collector, and endpoint."""
+        self._resolve_config = resolve_config
         self._collector = collector
         self._endpoint = endpoint
         self._interval_seconds = interval_seconds
         self._task: asyncio.Task[None] | None = None
 
     async def send_once(self) -> None:
-        """Snapshot counters and send if data exists."""
+        """Snapshot counters and send them if data exists and telemetry is enabled.
+
+        Counters are reset either way, so usage from a disabled period is
+        never sent after telemetry is turned back on.
+        """
         metrics = self._collector.snapshot_and_reset()
 
         has_data = (
@@ -80,8 +87,12 @@ class TelemetrySender:
         if not has_data:
             return
 
+        config = await self._resolve_config()
+        if not config.enabled:
+            return
+
         payload = build_payload(
-            config=self._config,
+            config=config,
             metrics=metrics,
             interval_seconds=self._interval_seconds,
         )
@@ -103,7 +114,7 @@ class TelemetrySender:
     def start(self) -> None:
         """Start the periodic send loop as a background task."""
         logger.info(
-            "Usage telemetry enabled (interval=%ds, endpoint=%s)",
+            "Usage telemetry sender started (interval=%ds, endpoint=%s); it sends only while telemetry is enabled",
             self._interval_seconds,
             self._endpoint,
         )

@@ -62,7 +62,7 @@ from luthien_proxy.telemetry import (
 )
 from luthien_proxy.ui import router as ui_router
 from luthien_proxy.usage_telemetry.collector import UsageCollector
-from luthien_proxy.usage_telemetry.config import resolve_telemetry_config
+from luthien_proxy.usage_telemetry.config import TelemetryConfig, resolve_telemetry_config
 from luthien_proxy.usage_telemetry.sender import TelemetrySender
 from luthien_proxy.utils import db
 from luthien_proxy.utils.constants import DB_URL_PREVIEW_LENGTH
@@ -297,22 +297,20 @@ def create_app(
 
         # Initialize usage telemetry
         settings = get_settings()
-        _telemetry_config = await resolve_telemetry_config(
-            db_pool=db_pool,
-            env_value=settings.usage_telemetry,
-        )
-        _usage_collector: UsageCollector | None = None
-        _telemetry_sender: TelemetrySender | None = None
-        if _telemetry_config.enabled:
-            _usage_collector = UsageCollector()
-            _telemetry_sender = TelemetrySender(
-                config=_telemetry_config,
-                collector=_usage_collector,
-                endpoint=settings.telemetry_endpoint,
-            )
-            _telemetry_sender.start()
-        else:
+
+        async def _current_telemetry_config() -> TelemetryConfig:
+            return await resolve_telemetry_config(db_pool=db_pool, env_value=get_settings().usage_telemetry)
+
+        startup_telemetry_config = await _current_telemetry_config()
+        if not startup_telemetry_config.enabled:
             logger.info("Usage telemetry disabled")
+        _usage_collector = UsageCollector()
+        _telemetry_sender = TelemetrySender(
+            resolve_config=_current_telemetry_config,
+            collector=_usage_collector,
+            endpoint=settings.telemetry_endpoint,
+        )
+        _telemetry_sender.start()
 
         _rate_limiter: TokenBucketRateLimiter | None = None
         if settings.rate_limit_rpm > 0:
@@ -418,8 +416,7 @@ def create_app(
         await _webhook_sender.stop()
         if _purger is not None:
             await _purger.stop()
-        if _telemetry_sender is not None:
-            await _telemetry_sender.stop()
+        await _telemetry_sender.stop()
         await _inference_provider_registry.close()
         await _credential_manager.close()
         await anthropic_client_cache.close_all()

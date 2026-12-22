@@ -1,6 +1,7 @@
 """Telemetry configuration resolution.
 
-Precedence: env var > DB stored value > default (enabled).
+Precedence: env var > DB stored value > default (enabled). If the DB can't
+be read, telemetry counts as disabled so a stored opt-out is never ignored.
 This is intentionally the OPPOSITE of the auth_config pattern where DB
 overrides env. Here the env var is the hard override so operators can
 disable telemetry without touching the DB.
@@ -41,6 +42,7 @@ async def resolve_telemetry_config(
         Resolved telemetry configuration
     """
     db_enabled: bool | None = None
+    db_read_failed = False
     deployment_id: str = str(uuid.uuid4())
     user_configured = False
 
@@ -53,11 +55,14 @@ async def resolve_telemetry_config(
                 deployment_id = str(row["deployment_id"])
                 user_configured = row["updated_by"] is not None
         except Exception:
-            logger.warning("Failed to read telemetry_config from DB, using defaults", exc_info=True)
+            db_read_failed = True
+            logger.warning("Failed to read telemetry_config from DB, treating telemetry as disabled", exc_info=True)
 
     # Precedence: env var > DB > default (enabled)
     if env_value is not None:
         enabled = env_value
+    elif db_read_failed:
+        enabled = False
     elif db_enabled is not None:
         enabled = db_enabled
     else:
