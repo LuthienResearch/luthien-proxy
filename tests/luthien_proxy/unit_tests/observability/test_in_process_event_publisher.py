@@ -2,10 +2,11 @@
 
 import asyncio
 import json
+import logging
 
 import pytest
 
-from luthien_proxy.observability.event_publisher import InProcessEventPublisher
+from luthien_proxy.observability.event_publisher import SUBSCRIBER_QUEUE_SIZE, InProcessEventPublisher
 
 
 class TestInProcessEventPublisher:
@@ -101,3 +102,104 @@ class TestInProcessEventPublisher:
         payload = json.loads(received[0].removeprefix("data: ").strip())
         assert payload["call_id"] == "call-1"
         assert payload["event_type"] == "test.event"
+
+
+async def _start_slow_consumer(publisher: InProcessEventPublisher) -> tuple[asyncio.Task, list[str], asyncio.Event]:
+    """Consumer that reads one event, then stalls until the gate opens, then reads everything else."""
+    received: list[str] = []
+    gate = asyncio.Event()
+
+    async def consume():
+        async for event in publisher.stream_events(heartbeat_seconds=999):
+            received.append(event)
+            if len(received) == 1:
+                await gate.wait()
+
+    task = asyncio.create_task(consume())
+    await asyncio.sleep(0.01)
+    await publisher.publish_event("first", "test.event")
+    await asyncio.sleep(0.01)
+    return task, received, gate
+
+
+class TestDroppedSubscriber:
+    @pytest.mark.asyncio
+    async def test_dropped_subscriber_gets_its_backlog_then_the_stream_ends(self):
+        publisher = InProcessEventPublisher()
+        task, received, gate = await _start_slow_consumer(publisher)
+
+        for i in range(SUBSCRIBER_QUEUE_SIZE + 1):
+            await publisher.publish_event(f"burst-{i}", "test.event")
+        for i in range(5):
+            await publisher.publish_event(f"after-drop-{i}", "test.event")
+        gate.set()
+        await asyncio.wait_for(task, timeout=2.0)
+
+        assert len(received) == 1 + SUBSCRIBER_QUEUE_SIZE
+        assert f"burst-{SUBSCRIBER_QUEUE_SIZE - 1}" in received[-1]
+        assert not any("after-drop" in event for event in received)
+
+    @pytest.mark.asyncio
+    async def test_subscriber_is_dropped_once_and_gets_nothing_published_afterwards(self, caplog):
+        publisher = InProcessEventPublisher()
+        task, received, gate = await _start_slow_consumer(publisher)
+
+        with caplog.at_level(logging.WARNING, logger="luthien_proxy.observability.event_publisher"):
+            for i in range(SUBSCRIBER_QUEUE_SIZE + 1):
+                await publisher.publish_event(f"burst-{i}", "test.event")
+            gate.set()
+            for i in range(50):
+                await publisher.publish_event(f"while-draining-{i}", "test.event")
+                await asyncio.sleep(0)
+            await asyncio.wait_for(task, timeout=2.0)
+
+        assert [r.getMessage() for r in caplog.records].count("Dropping slow event subscriber") == 1
+        assert not any("while-draining" in event for event in received)
+
+    @pytest.mark.asyncio
+    async def test_subscriber_that_keeps_up_is_not_affected(self):
+        publisher = InProcessEventPublisher()
+        slow_task, _, gate = await _start_slow_consumer(publisher)
+        fast_received: list[str] = []
+
+        async def consume_fast():
+            async for event in publisher.stream_events(heartbeat_seconds=999):
+                fast_received.append(event)
+
+        fast_task = asyncio.create_task(consume_fast())
+        await asyncio.sleep(0.01)
+        for i in range(SUBSCRIBER_QUEUE_SIZE + 10):
+            await publisher.publish_event(f"burst-{i}", "test.event")
+            if i % 100 == 0:
+                await asyncio.sleep(0)
+        await asyncio.sleep(0.05)
+
+        assert len(fast_received) == SUBSCRIBER_QUEUE_SIZE + 10
+        assert not fast_task.done()
+        gate.set()
+        await asyncio.wait_for(slow_task, timeout=2.0)
+        fast_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await fast_task
+
+    @pytest.mark.asyncio
+    async def test_reconnecting_after_a_drop_receives_new_events(self):
+        publisher = InProcessEventPublisher()
+        task, _, gate = await _start_slow_consumer(publisher)
+        for i in range(SUBSCRIBER_QUEUE_SIZE + 1):
+            await publisher.publish_event(f"burst-{i}", "test.event")
+        gate.set()
+        await asyncio.wait_for(task, timeout=2.0)
+
+        received: list[str] = []
+
+        async def reconnect():
+            async for event in publisher.stream_events(heartbeat_seconds=999):
+                received.append(event)
+                break
+
+        reconnect_task = asyncio.create_task(reconnect())
+        await asyncio.sleep(0.01)
+        await publisher.publish_event("after-reconnect", "test.event")
+        await asyncio.wait_for(reconnect_task, timeout=1.0)
+        assert "after-reconnect" in received[0]

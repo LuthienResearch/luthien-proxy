@@ -15,6 +15,7 @@ import asyncio
 import json
 import logging
 import time
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, AsyncGenerator, Protocol, runtime_checkable
 
@@ -82,6 +83,14 @@ class EventPublisherProtocol(Protocol):
 
 # --- In-process implementation ---
 
+SUBSCRIBER_QUEUE_SIZE = 1000
+
+
+@dataclass(eq=False)
+class _Subscriber:
+    queue: asyncio.Queue[str] = field(default_factory=lambda: asyncio.Queue(maxsize=SUBSCRIBER_QUEUE_SIZE))
+    dropped: bool = False
+
 
 class InProcessEventPublisher:
     """In-process event publisher using asyncio queues.
@@ -92,7 +101,7 @@ class InProcessEventPublisher:
 
     def __init__(self) -> None:
         """Initialize with empty subscriber set."""
-        self._subscribers: set[asyncio.Queue[str]] = set()
+        self._subscribers: set[_Subscriber] = set()
 
     async def publish_event(
         self,
@@ -104,39 +113,43 @@ class InProcessEventPublisher:
         event = build_activity_event(call_id, event_type, data)
         payload = format_sse_payload(json.dumps(event))
 
-        dead_queues: list[asyncio.Queue[str]] = []
-        for queue in list(self._subscribers):
+        for subscriber in list(self._subscribers):
             try:
-                queue.put_nowait(payload)
+                subscriber.queue.put_nowait(payload)
             except asyncio.QueueFull:
-                dead_queues.append(queue)
+                subscriber.dropped = True
+                self._subscribers.discard(subscriber)
                 logger.warning("Dropping slow event subscriber")
-
-        for q in dead_queues:
-            self._subscribers.discard(q)
 
     async def stream_events(
         self,
         heartbeat_seconds: float = 15.0,
     ) -> AsyncGenerator[str, None]:
-        """Stream SSE events, yielding heartbeats when idle."""
-        queue: asyncio.Queue[str] = asyncio.Queue(maxsize=1000)
-        self._subscribers.add(queue)
+        """Stream SSE events, yielding heartbeats when idle.
+
+        A subscriber dropped for falling behind gets its backlog, then the
+        stream ends so the client reconnects instead of waiting on heartbeats.
+        """
+        subscriber = _Subscriber()
+        self._subscribers.add(subscriber)
         last_heartbeat = time.monotonic()
 
         try:
             while True:
+                if subscriber.dropped and subscriber.queue.empty():
+                    logger.info("Ending activity stream of a dropped subscriber so it reconnects")
+                    return
                 if should_send_heartbeat(last_heartbeat, heartbeat_seconds):
                     last_heartbeat = time.monotonic()
                     yield heartbeat_event()
                     continue
 
                 try:
-                    event = await asyncio.wait_for(queue.get(), timeout=1.0)
+                    event = await asyncio.wait_for(subscriber.queue.get(), timeout=1.0)
                     yield event
                 except asyncio.TimeoutError:
                     continue
         except asyncio.CancelledError:
             raise
         finally:
-            self._subscribers.discard(queue)
+            self._subscribers.discard(subscriber)
