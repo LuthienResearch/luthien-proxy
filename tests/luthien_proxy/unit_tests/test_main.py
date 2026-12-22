@@ -5,6 +5,8 @@
 
 import asyncio
 import os
+import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -1055,6 +1057,40 @@ class TestConnectRedis:
 
             with pytest.raises(RuntimeError, match="Failed to connect to Redis"):
                 await connect_redis("redis://invalid:6379")
+
+
+class TestGatewayProcessExit:
+    """Test the exit status of the gateway process."""
+
+    def test_startup_failure_exits_with_uvicorn_startup_failure_code(self, tmp_path):
+        """Supervisors must see a failed startup as a failure, not a clean stop."""
+        invalid_policy = tmp_path / "policy.yaml"
+        invalid_policy.write_text(
+            "policy:\n"
+            '  class: "luthien_proxy.policies.tool_call_judge_policy:ToolCallJudgePolicy"\n'
+            "  config:\n"
+            "    probability_threshold: 5\n"
+        )
+
+        result = subprocess.run(
+            [sys.executable, "-m", "luthien_proxy.main"],
+            env={
+                "PATH": os.environ["PATH"],
+                "HOME": str(tmp_path),
+                "DATABASE_URL": f"sqlite:///{tmp_path / 'gateway.db'}",
+                "ADMIN_API_KEY": "test-admin-key",
+                "POLICY_SOURCE": "file",
+                "POLICY_CONFIG": str(invalid_policy),
+                "USAGE_TELEMETRY": "false",
+            },
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+        assert "Failed to initialize PolicyManager" in result.stderr + result.stdout
+        assert result.returncode == 3
 
 
 class TestPropagateCliOverridesToEnv:
