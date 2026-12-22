@@ -25,12 +25,10 @@ trap cleanup SIGTERM SIGINT
 if [ ! -s "$PGDATA/PG_VERSION" ]; then
     echo "==> Initialising PostgreSQL data directory..."
     chown -R postgres:postgres "$PGDATA"
-    su -s /bin/bash postgres -c "$PG_BIN/initdb -D $PGDATA"
-
-    # Allow password-based connections on localhost
-    echo "host all all 127.0.0.1/32 md5" >> "$PGDATA/pg_hba.conf"
-    echo "host all all ::1/128 md5" >> "$PGDATA/pg_hba.conf"
+    su -s /bin/bash postgres -c "$PG_BIN/initdb -D $PGDATA --auth-local=peer --auth-host=scram-sha-256"
 fi
+
+runuser -u postgres -- python3 -I /app/docker/pg_hba_without_trust.py "$PGDATA/pg_hba.conf"
 
 echo "==> Starting PostgreSQL..."
 su -s /bin/bash postgres -c "$PG_BIN/pg_ctl -D $PGDATA -l /var/log/postgresql.log start -w"
@@ -47,6 +45,8 @@ PG_USER="$PG_USER" PG_PASS="$PG_PASS" PG_DB="$PG_DB" runuser -u postgres -- psql
 SELECT NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'user') AS create_user \gset
 \if :create_user
 CREATE USER :"user" WITH PASSWORD :'password';
+\else
+ALTER USER :"user" WITH PASSWORD :'password';
 \endif
 SELECT NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = :'database') AS create_database \gset
 \if :create_database
