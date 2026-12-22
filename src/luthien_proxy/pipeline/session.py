@@ -35,11 +35,15 @@ def extract_session_id_from_anthropic_body(body: dict[str, Any]) -> str | None:
     1. API key mode: ``user_<hash>_account__session_<uuid>``
     2. OAuth mode: JSON string ``{"device_id": "...", "session_id": "..."}``
 
+    The extracted value is cleaned with :func:`_sanitize_identifier` before it
+    is returned, because it is stored in the history tables and Postgres
+    rejects a NUL character in a text column.
+
     Args:
         body: Raw request body as dict
 
     Returns:
-        Session UUID if found, None otherwise
+        Cleaned session ID if found, None otherwise
     """
     metadata = body.get("metadata")
     if not isinstance(metadata, dict):
@@ -56,15 +60,15 @@ def extract_session_id_from_anthropic_body(body: dict[str, Any]) -> str | None:
     # Try API key format: user_<hash>_account__session_<uuid>
     match = _SESSION_PATTERN.search(user_id)
     if match:
-        return match.group(1)
+        return _sanitize_identifier(match.group(1))
 
     # Try OAuth format: JSON string with session_id field
     try:
         parsed = json.loads(user_id)
         if isinstance(parsed, dict):
             session_id = parsed.get("session_id")
-            if isinstance(session_id, str) and session_id:
-                return session_id
+            if isinstance(session_id, str):
+                return _sanitize_identifier(session_id)
     except (json.JSONDecodeError, TypeError):
         pass
 
@@ -81,34 +85,43 @@ def extract_session_id_from_headers(headers: dict[str, str]) -> str | None:
         headers: Request headers (keys should be lowercase)
 
     Returns:
-        Session ID if header present and non-empty, None otherwise
+        Cleaned session ID (see :func:`_sanitize_identifier`), or None if the
+        header is absent or nothing is left after cleaning
     """
     value = headers.get(SESSION_ID_HEADER)
     # Normalize empty strings to None for consistent handling
-    return value if value else None
+    return _sanitize_identifier(value) if value else None
 
 
-_USER_ID_MAX_LENGTH = 256
+_IDENTIFIER_MAX_LENGTH = 256
 _BEARER_PREFIX = "Bearer "
 
 
-def _sanitize_user_id(value: str) -> str | None:
-    """Sanitize user ID by stripping ASCII C0 controls + DEL and truncating.
+def _is_storable_identifier_char(char: str) -> bool:
+    code_point = ord(char)
+    return code_point >= 0x20 and code_point != 0x7F and not 0xD800 <= code_point <= 0xDFFF
+
+
+def _sanitize_identifier(value: str) -> str | None:
+    """Sanitize a client-supplied session or user ID by stripping unsafe characters and truncating.
 
     Strips bytes < 0x20 and 0x7F (sufficient to prevent log/CSV injection
-    via CR/LF/TAB/NUL). Does NOT strip Unicode Cf/Cc categories
+    via CR/LF/TAB/NUL) and lone surrogates U+D800-U+DFFF, which an unpaired
+    JSON surrogate escape produces and which cannot be encoded as UTF-8.
+    Either kind makes the database reject the call's history rows.
+    Does NOT strip Unicode Cf/Cc categories
     (zero-width joiners, RTL overrides, U+0080-U+009F C1 controls) — those
-    matter only when the value is rendered in a UI, and the history UI
-    does not render user_id today. Tighten this if/when the UI lands.
+    only change how the value looks when it is rendered in a UI, not how
+    it is stored or logged.
 
     Args:
-        value: Raw user ID string
+        value: Raw session or user ID string
 
     Returns:
-        Sanitized user ID (max 256 chars, no ASCII C0/DEL), or None if empty
+        Sanitized ID (max 256 chars, no ASCII C0/DEL, no lone surrogates), or None if empty
     """
-    cleaned = "".join(ch for ch in value if ord(ch) >= 0x20 and ord(ch) != 0x7F).strip()
-    return cleaned[:_USER_ID_MAX_LENGTH] if cleaned else None
+    cleaned = "".join(char for char in value if _is_storable_identifier_char(char)).strip()
+    return cleaned[:_IDENTIFIER_MAX_LENGTH] if cleaned else None
 
 
 def extract_user_id_from_headers(headers: dict[str, str], *, trust_header: bool) -> str | None:
@@ -131,7 +144,7 @@ def extract_user_id_from_headers(headers: dict[str, str], *, trust_header: bool)
     value = headers.get(USER_ID_HEADER)
     if not value:
         return None
-    return _sanitize_user_id(value)
+    return _sanitize_identifier(value)
 
 
 def extract_user_id_from_authorization_header(header_value: str | None) -> str | None:
@@ -218,7 +231,7 @@ def extract_user_id_from_bearer_token(token: str | None) -> str | None:
     sub = payload.get("sub")
     if not isinstance(sub, str) or not sub:
         return None
-    return _sanitize_user_id(sub)
+    return _sanitize_identifier(sub)
 
 
 __all__ = [

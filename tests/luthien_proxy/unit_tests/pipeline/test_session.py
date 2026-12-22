@@ -1,5 +1,7 @@
 """Unit tests for session ID extraction functions."""
 
+import json
+
 from luthien_proxy.pipeline.session import (
     SESSION_ID_HEADER,
     USER_ID_HEADER,
@@ -123,6 +125,36 @@ class TestExtractSessionIdFromAnthropicBody:
             session_id = extract_session_id_from_anthropic_body(body)
             assert session_id == expected_session_id, f"Failed for user_id: {user_id}"
 
+    def test_strips_control_characters_from_oauth_session_id(self):
+        """A NUL in the session id would make Postgres reject every history write for the call."""
+        body = {"metadata": {"user_id": json.dumps({"session_id": "abc\x00def\x1f\x7f-1"})}}
+        assert extract_session_id_from_anthropic_body(body) == "abcdef-1"
+
+    def test_returns_none_for_oauth_session_id_of_only_control_characters(self):
+        """Nothing left after cleaning means no session id."""
+        body = {"metadata": {"user_id": json.dumps({"session_id": "\x00\r\n\t "})}}
+        assert extract_session_id_from_anthropic_body(body) is None
+
+    def test_strips_lone_surrogates_from_oauth_session_id(self):
+        """An unpaired JSON surrogate escape can't be encoded as UTF-8, so the database would reject it."""
+        body = {"metadata": {"user_id": '{"session_id":"sess\\ud800-\\udfff1"}'}}
+        assert extract_session_id_from_anthropic_body(body) == "sess-1"
+
+    def test_keeps_surrogate_pairs_in_oauth_session_id(self):
+        """A paired escape decodes to one real character and is kept."""
+        body = {"metadata": {"user_id": '{"session_id":"sess-\\ud83d\\ude00"}'}}
+        assert extract_session_id_from_anthropic_body(body) == "sess-\U0001f600"
+
+    def test_truncates_long_oauth_session_id(self):
+        """OAuth-format session ids are capped at 256 chars."""
+        body = {"metadata": {"user_id": json.dumps({"session_id": "s" * 300})}}
+        assert extract_session_id_from_anthropic_body(body) == "s" * 256
+
+    def test_truncates_long_api_key_format_session_id(self):
+        """API-key-format session ids are capped at 256 chars."""
+        body = {"metadata": {"user_id": "user_hash_account__session_" + "a" * 300}}
+        assert extract_session_id_from_anthropic_body(body) == "a" * 256
+
 
 class TestExtractSessionIdFromHeaders:
     """Tests for extract_session_id_from_headers function."""
@@ -161,6 +193,18 @@ class TestExtractSessionIdFromHeaders:
     def test_header_name_constant(self):
         """Test the header name constant is correct."""
         assert SESSION_ID_HEADER == "x-session-id"
+
+    def test_strips_control_characters(self):
+        """Control characters are stripped from the x-session-id value."""
+        assert extract_session_id_from_headers({SESSION_ID_HEADER: "my\x00session\x7f-1"}) == "mysession-1"
+
+    def test_returns_none_if_only_control_characters_or_whitespace(self):
+        """Nothing left after cleaning means no session id."""
+        assert extract_session_id_from_headers({SESSION_ID_HEADER: "\x00 \t\x1b"}) is None
+
+    def test_truncates_to_max_length(self):
+        """Header session ids are capped at 256 chars."""
+        assert extract_session_id_from_headers({SESSION_ID_HEADER: "h" * 300}) == "h" * 256
 
 
 class TestExtractUserIdFromHeaders:
@@ -316,6 +360,10 @@ class TestExtractUserIdFromBearerToken:
         token = self._make_jwt("user\r\nX-Injected: evil")
         assert extract_user_id_from_bearer_token(token) == "userX-Injected: evil"
 
+    def test_strips_lone_surrogates_from_sub(self):
+        token = self._make_jwt("alice\ud800")
+        assert extract_user_id_from_bearer_token(token) == "alice"
+
     def test_truncates_sub_to_max_length(self):
         token = self._make_jwt("a" * 300)
         result = extract_user_id_from_bearer_token(token)
@@ -373,7 +421,7 @@ class TestExtractUserIdHeaderEdgeCases:
     """Edge cases pinned for regressions."""
 
     def test_whitespace_only_header_returns_none(self):
-        # `_sanitize_user_id` strips whitespace; a header containing only spaces
+        # `_sanitize_identifier` strips whitespace; a header containing only spaces
         # must reduce to None rather than the empty string.
         assert extract_user_id_from_headers({USER_ID_HEADER: "   \t  "}, trust_header=True) is None
 
