@@ -9,6 +9,7 @@ import ipaddress
 import logging
 import os
 import secrets
+import socket
 from collections.abc import MutableMapping, Sequence
 from contextlib import asynccontextmanager
 from typing import Any
@@ -625,6 +626,27 @@ async def connect_redis(redis_url: str) -> Redis:
         raise RuntimeError(f"Failed to connect to Redis: {exc}") from exc
 
 
+class GatewayServer(uvicorn.Server):
+    """Uvicorn server that ends the activity streams when it shuts down.
+
+    Uvicorn waits for every open response before it runs the lifespan shutdown,
+    and an activity stream only ends when it's told to, so ending the streams in
+    the lifespan would be too late.
+    """
+
+    def __init__(self, config: uvicorn.Config, app: FastAPI) -> None:
+        """Initialize with the uvicorn config and the gateway app it serves."""
+        super().__init__(config)
+        self._app = app
+
+    async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
+        """End the activity streams, then shut down as uvicorn does."""
+        event_publisher = self._app.state.dependencies.event_publisher
+        if event_publisher is not None:
+            event_publisher.end_streams()
+        await super().shutdown(sockets)
+
+
 def load_config_from_env(settings: Settings | None = None) -> dict:
     """Load and validate configuration from environment variables.
 
@@ -926,7 +948,7 @@ if __name__ == "__main__":
                 log_level = "info"
             logger.info(f"Using log level: {log_level}")
             server_config = uvicorn.Config(app, host="0.0.0.0", port=port, log_level=log_level)
-            server = uvicorn.Server(server_config)
+            server = GatewayServer(server_config, app)
             await server.serve()
             if not server.started:
                 raise SystemExit(STARTUP_FAILURE)

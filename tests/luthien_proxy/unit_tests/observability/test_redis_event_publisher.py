@@ -629,3 +629,23 @@ class TestRedisEventPublisher:
         # Verify each call was to the correct channel
         for call in mock_redis.publish.call_args_list:
             assert call[0][0] == ACTIVITY_CHANNEL
+
+    @pytest.mark.asyncio
+    async def test_end_streams_ends_open_and_later_streams(self) -> None:
+        async def no_message(*args: Any, **kwargs: Any) -> None:
+            await asyncio.sleep(0.01)
+
+        publisher = RedisEventPublisher(FakeRedis())  # type: ignore
+
+        async def consume() -> list[str]:
+            return [event async for event in publisher.stream_events(heartbeat_seconds=999)]
+
+        with patch.object(FakePubSub, "get_message", no_message):
+            open_streams = [asyncio.create_task(consume()) for _ in range(2)]
+            await asyncio.sleep(0.05)
+            assert not any(stream.done() for stream in open_streams)
+
+            publisher.end_streams()
+
+            assert await asyncio.wait_for(asyncio.gather(*open_streams), timeout=1.0) == [[], []]
+            assert await asyncio.wait_for(consume(), timeout=0.5) == []
