@@ -16,7 +16,7 @@ from rich.panel import Panel
 
 from luthien_cli.commands.up import wait_for_healthy
 from luthien_cli.config import DEFAULT_CONFIG_PATH, load_config_or_start_fresh, save_config
-from luthien_cli.local_process import find_free_port, stop_gateway
+from luthien_cli.local_process import find_free_port, is_gateway_running, stop_gateway, write_gateway_pid
 
 DEFAULT_CLONE_PATH = Path.home() / "luthien-proxy"
 GITHUB_REPO = "LuthienResearch/luthien-proxy"
@@ -57,7 +57,6 @@ POLICY_CHOICES = {
     ),
 }
 
-PID_FILE = "gateway.pid"
 LOG_FILE = "gateway.log"
 
 
@@ -251,14 +250,8 @@ def _start_hackathon_gateway(console: Console, repo_path: Path, port: int) -> in
         raise RuntimeError("Local mode requires Unix (Linux/macOS).")
 
     # Stop existing gateway if running
-    pid_path = repo_path / PID_FILE
-    if pid_path.exists():
-        try:
-            old_pid = int(pid_path.read_text().strip())
-            os.kill(old_pid, 0)
-            stop_gateway(str(repo_path), console=console)
-        except (ValueError, OSError):
-            pid_path.unlink(missing_ok=True)
+    if is_gateway_running(str(repo_path)):
+        stop_gateway(str(repo_path), console=console)
 
     uv = shutil.which("uv")
     if not uv:
@@ -289,7 +282,7 @@ def _start_hackathon_gateway(console: Console, repo_path: Path, port: int) -> in
         )
 
     try:
-        pid_path.write_text(str(proc.pid))
+        write_gateway_pid(str(repo_path), proc.pid)
     except Exception:
         proc.terminate()
         raise
