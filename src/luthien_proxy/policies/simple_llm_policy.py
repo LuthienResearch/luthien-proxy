@@ -275,11 +275,6 @@ class SimpleLLMPolicy(BasePolicy, AnthropicHookPolicy):
                 tool_id = f"toolu_{uuid4().hex[:24]}"
                 input_json = json.dumps(rblock.input or {})
                 builder.buffer_tool(id=tool_id, name=rblock.name or "", input_json=input_json)
-            else:
-                logger.warning(
-                    "SimpleLLMPolicy: unknown replacement block type %r — skipping",
-                    rblock.type,
-                )
         return events
 
     # ========================================================================

@@ -168,10 +168,39 @@ def build_judge_prompt(
     ]
 
 
+def _parse_replacement_block(block: object) -> ReplacementBlock:
+    if not isinstance(block, dict):
+        raise ValueError("Each block must be a JSON object")
+    block_type = block.get("type")
+    if not block_type:
+        raise ValueError("Each block must have a 'type' field")
+
+    if block_type == "text":
+        if "text" not in block:
+            raise ValueError("text block: 'text' field is required")
+        if not isinstance(block["text"], str):
+            raise ValueError("text block: 'text' must be a string")
+        return ReplacementBlock(type="text", text=block["text"])
+
+    if block_type == "tool_use":
+        if "name" not in block:
+            raise ValueError("tool_use block: 'name' field is required")
+        name = block["name"]
+        if not isinstance(name, str) or not name:
+            raise ValueError("tool_use block: 'name' must be a non-empty string")
+        tool_input = block.get("input", {})
+        if not isinstance(tool_input, dict):
+            raise ValueError("tool_use block: 'input' must be a JSON object")
+        return ReplacementBlock(type="tool_use", name=name, input=tool_input)
+
+    raise ValueError("Block type must be 'text' or 'tool_use'")
+
+
 def parse_judge_action(raw: str) -> JudgeAction:
     """Parse a raw judge response string into a JudgeAction.
 
-    Raises ValueError on malformed responses.
+    Raises ValueError on malformed responses, including replacement blocks
+    that couldn't be sent on the wire as-is.
     """
     data = parse_judge_response(raw)
 
@@ -186,33 +215,10 @@ def parse_judge_action(raw: str) -> JudgeAction:
         return JudgeAction(action="pass")
 
     raw_blocks = data.get("blocks")
-    if not raw_blocks:
+    if not isinstance(raw_blocks, list) or not raw_blocks:
         raise ValueError("'replace' action requires non-empty 'blocks' array")
 
-    replacement_blocks: list[ReplacementBlock] = []
-    for block in raw_blocks:
-        block_type = block.get("type")
-        if not block_type:
-            raise ValueError("Each block must have a 'type' field")
-
-        if block_type == "text":
-            if "text" not in block:
-                raise ValueError("text block: 'text' field is required")
-            replacement_blocks.append(ReplacementBlock(type="text", text=block["text"]))
-        elif block_type == "tool_use":
-            if "name" not in block:
-                raise ValueError("tool_use block: 'name' field is required")
-            replacement_blocks.append(
-                ReplacementBlock(
-                    type="tool_use",
-                    name=block["name"],
-                    input=block.get("input", {}),
-                )
-            )
-        else:
-            replacement_blocks.append(ReplacementBlock(type=block_type, text=block.get("text")))
-
-    return JudgeAction(action="replace", blocks=tuple(replacement_blocks))
+    return JudgeAction(action="replace", blocks=tuple(_parse_replacement_block(block) for block in raw_blocks))
 
 
 async def call_simple_llm_judge(

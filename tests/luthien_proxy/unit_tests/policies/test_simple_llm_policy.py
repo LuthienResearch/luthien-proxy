@@ -7,8 +7,9 @@ mocked — the utils tests cover actual judge invocation.
 
 from __future__ import annotations
 
+import json
 from typing import Any, cast
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from anthropic.lib.streaming import MessageStreamEvent
@@ -37,6 +38,7 @@ from tests.luthien_proxy.unit_tests.policies.anthropic_event_builders import (
     tool_start,
 )
 
+from luthien_proxy.inference.base import InferenceResult
 from luthien_proxy.policies.simple_llm_policy import (
     JUDGE_ERROR_BLOCKED_MESSAGE,
     JUDGE_UNAVAILABLE_WARNING,
@@ -1407,3 +1409,117 @@ class TestToolUseTrailingNonStreaming:
         types = [b.get("type") for b in result["content"]]
         assert types == ["text", "tool_use", "tool_use"], f"Got: {types}"
         assert mock_judge.call_count == 3
+
+
+# ============================================================================
+# Malformed judge replacements go through on_error (real parser, mocked provider)
+# ============================================================================
+
+MALFORMED_REPLACEMENTS = [
+    {"type": "text", "text": {"nested": "object"}},
+    {"type": "tool_use", "name": "Bash", "input": "rm -rf /"},
+    {"type": "tool_use", "name": "", "input": {}},
+    {"type": "image", "text": "x"},
+]
+
+
+def _policy_with_judge_reply(reply: str, on_error: str) -> tuple[SimpleLLMPolicy, MagicMock]:
+    policy = SimpleLLMPolicy(
+        SimpleLLMJudgeConfig(
+            instructions="test instructions",
+            on_error=on_error,
+            auth_provider="user_credentials",
+            max_retries=1,
+            retry_delay=0,
+        )
+    )
+    provider = MagicMock()
+    provider.complete = AsyncMock(return_value=InferenceResult.from_text(reply))
+    return policy, provider
+
+
+def _malformed_reply(block: dict) -> str:
+    return json.dumps({"action": "replace", "blocks": [block]})
+
+
+async def _stream_through(policy: SimpleLLMPolicy, provider: MagicMock, events: list) -> list:
+    ctx = _make_context()
+    dispatch = MagicMock(provider=provider, credential_override=None)
+    output: list = []
+    with patch("luthien_proxy.policies.simple_llm_policy.resolve_inference_provider", AsyncMock(return_value=dispatch)):
+        for event in events:
+            output.extend(await policy.on_anthropic_stream_event(cast(MessageStreamEvent, event), ctx))
+    return output
+
+
+class TestMalformedJudgeReplacement:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("block", MALFORMED_REPLACEMENTS)
+    async def test_streaming_text_with_on_error_pass_keeps_the_original_text(self, block):
+        policy, provider = _policy_with_judge_reply(_malformed_reply(block), on_error="pass")
+        events = [text_start(0), text_delta("original answer", 0), block_stop(0), message_delta("end_turn")]
+
+        output = await _stream_through(policy, provider, events)
+
+        validate_anthropic_event_ordering(full_stream(output)).assert_valid()
+        texts = [
+            e.delta.text for e in output if isinstance(e, RawContentBlockDeltaEvent) and isinstance(e.delta, TextDelta)
+        ]
+        assert texts[0] == "original answer"
+        assert any(JUDGE_UNAVAILABLE_WARNING in text for text in texts[1:])
+        assert provider.complete.await_count == 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("block", MALFORMED_REPLACEMENTS)
+    async def test_streaming_tool_with_on_error_block_never_emits_the_replacement(self, block):
+        policy, provider = _policy_with_judge_reply(_malformed_reply(block), on_error="block")
+        events = [tool_start(0), tool_delta('{"command": "ls"}', 0), block_stop(0), message_delta("tool_use")]
+
+        output = await _stream_through(policy, provider, events)
+
+        validate_anthropic_event_ordering(full_stream(output)).assert_valid()
+        assert not [
+            e for e in output if isinstance(e, RawContentBlockStartEvent) and e.content_block.type == "tool_use"
+        ]
+        text = "".join(
+            e.delta.text for e in output if isinstance(e, RawContentBlockDeltaEvent) and isinstance(e.delta, TextDelta)
+        )
+        assert "policy evaluation unavailable" in text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("block", MALFORMED_REPLACEMENTS)
+    async def test_non_streaming_with_on_error_pass_keeps_the_original_tool_call(self, block):
+        policy, provider = _policy_with_judge_reply(_malformed_reply(block), on_error="pass")
+        original_tool = {"type": "tool_use", "id": "toolu_abc", "name": "Bash", "input": {"command": "ls"}}
+        response: dict[str, Any] = {"content": [dict(original_tool)], "stop_reason": "tool_use"}
+        dispatch = MagicMock(provider=provider, credential_override=None)
+
+        with patch(
+            "luthien_proxy.policies.simple_llm_policy.resolve_inference_provider", AsyncMock(return_value=dispatch)
+        ):
+            result = await policy.on_anthropic_response(response, _make_context())
+
+        tool_blocks = [b for b in result["content"] if b["type"] == "tool_use"]
+        assert len(tool_blocks) == 1
+        assert tool_blocks[0]["input"] == {"command": "ls"}
+        assert all(isinstance(b.get("text", ""), str) for b in result["content"])
+
+    @pytest.mark.asyncio
+    async def test_valid_tool_replacement_is_still_applied(self):
+        reply = json.dumps(
+            {"action": "replace", "blocks": [{"type": "tool_use", "name": "Ls", "input": {"path": "."}}]}
+        )
+        policy, provider = _policy_with_judge_reply(reply, on_error="block")
+        events = [tool_start(0), tool_delta('{"command": "rm -rf /"}', 0), block_stop(0), message_delta("tool_use")]
+
+        output = await _stream_through(policy, provider, events)
+
+        validate_anthropic_event_ordering(full_stream(output)).assert_valid()
+        starts = [e for e in output if isinstance(e, RawContentBlockStartEvent) and e.content_block.type == "tool_use"]
+        assert [s.content_block.name for s in starts] == ["Ls"]
+        tool_json = "".join(
+            e.delta.partial_json
+            for e in output
+            if isinstance(e, RawContentBlockDeltaEvent) and e.delta.type == "input_json_delta"
+        )
+        assert json.loads(tool_json) == {"path": "."}
