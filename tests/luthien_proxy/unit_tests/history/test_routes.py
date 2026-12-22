@@ -26,6 +26,7 @@ from luthien_proxy.history.models import (
 from luthien_proxy.history.routes import (
     api_router,
     export_session,
+    export_session_jsonl_endpoint,
     get_session,
     list_sessions,
 )
@@ -347,6 +348,73 @@ class TestExportSessionRoute:
             assert ">" not in disposition
             assert "(" not in disposition
             assert ")" not in disposition
+
+
+def _empty_session(session_id: str) -> SessionDetail:
+    return SessionDetail(
+        session_id=session_id,
+        first_timestamp="2025-01-15T10:00:00",
+        last_timestamp="2025-01-15T11:00:00",
+        turns=[],
+        total_policy_interventions=0,
+        models_used=[],
+    )
+
+
+async def _export(endpoint, session_id: str):
+    with patch(
+        "luthien_proxy.history.routes.fetch_session_detail",
+        new_callable=AsyncMock,
+        return_value=_empty_session(session_id),
+    ):
+        return await endpoint(session_id=session_id, _=AUTH_TOKEN, db_pool=MagicMock())
+
+
+class TestExportFilenameEncoding:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("endpoint", "extension"), [(export_session, "md"), (export_session_jsonl_endpoint, "jsonl")]
+    )
+    async def test_non_latin1_letters_get_an_ascii_name_and_an_rfc5987_name(self, endpoint, extension):
+        result = await _export(endpoint, "sess-日本")
+
+        assert result.headers["Content-Disposition"] == (
+            f'attachment; filename="conversation_sess-__.{extension}"; '
+            f"filename*=UTF-8''conversation_sess-%E6%97%A5%E6%9C%AC.{extension}"
+        )
+        result.headers["Content-Disposition"].encode("latin-1")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("session_id", "ascii_name", "encoded_name"),
+        [
+            ("sess-é", "conversation_sess-_.md", "conversation_sess-%C3%A9.md"),
+            ("Иван_01", "conversation______01.md", "conversation_%D0%98%D0%B2%D0%B0%D0%BD_01.md"),
+        ],
+    )
+    async def test_other_non_ascii_letters(self, session_id, ascii_name, encoded_name):
+        result = await _export(export_session, session_id)
+        assert result.headers["Content-Disposition"] == (
+            f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{encoded_name}"
+        )
+
+    @pytest.mark.asyncio
+    async def test_ascii_ids_have_no_filename_star(self):
+        result = await _export(export_session, "abc-123_X")
+        assert result.headers["Content-Disposition"] == 'attachment; filename="conversation_abc-123_X.md"'
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "session_id",
+        ['日本"; filename="evil.exe', "日本\r\nSet-Cookie: x=1", "日本;\\../..%2F", "<script>日本</script>"],
+    )
+    async def test_quotes_separators_and_control_characters_never_reach_the_header(self, session_id):
+        result = await _export(export_session, session_id)
+        disposition = result.headers["Content-Disposition"]
+        filename_part, _, encoded_part = disposition.partition("; filename*=UTF-8''")
+        assert filename_part.count('"') == 2
+        assert all(c not in disposition for c in "\r\n\\<>")
+        assert all(c.isalnum() or c in "%_.-" for c in encoded_part)
 
 
 class TestUserLabelRoutes:
