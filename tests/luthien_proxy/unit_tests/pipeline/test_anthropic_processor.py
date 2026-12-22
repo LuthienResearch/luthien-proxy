@@ -633,6 +633,40 @@ class TestAnthropicRequestFlow:
         assert response.headers.get("x-call-id")
         mock_anthropic_client.complete.assert_called_once_with(anthropic_body, extra_headers=None)
 
+    @pytest.mark.parametrize(
+        "upstream_text",
+        ["broken \ud83d emoji", "trailing low \udfff", "\ud800", "emoji 😀 and ü stay intact"],
+    )
+    @pytest.mark.asyncio
+    async def test_non_streaming_reply_keeps_lone_surrogates_as_json_escapes(
+        self, upstream_text, mock_request, mock_anthropic_response, mock_anthropic_client, mock_policy, mock_emitter
+    ):
+        mock_anthropic_response["content"] = [{"type": "text", "text": upstream_text}]
+        mock_anthropic_client.complete = AsyncMock(return_value=mock_anthropic_response)
+        mock_request.json = AsyncMock(
+            return_value={
+                "model": DEFAULT_TEST_MODEL,
+                "messages": [{"role": "user", "content": "Hi"}],
+                "max_tokens": 1024,
+                "stream": False,
+            }
+        )
+
+        with patch("luthien_proxy.pipeline.anthropic_processor.tracer") as mock_tracer:
+            mock_tracer.start_as_current_span.return_value.__enter__ = MagicMock(return_value=MagicMock())
+            mock_tracer.start_as_current_span.return_value.__exit__ = MagicMock(return_value=False)
+
+            response = await process_anthropic_request(
+                request=mock_request,
+                policy=mock_policy,
+                anthropic_client=mock_anthropic_client,
+                emitter=mock_emitter,
+            )
+
+        assert isinstance(response, JSONResponse)
+        decoded_body = bytes(response.body).decode("utf-8")
+        assert json.loads(decoded_body)["content"][0]["text"] == upstream_text
+
     @pytest.mark.asyncio
     async def test_emits_client_response_event(self, mock_request, mock_anthropic_client, mock_policy, mock_emitter):
         anthropic_body: AnthropicRequest = {
