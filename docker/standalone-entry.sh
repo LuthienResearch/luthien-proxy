@@ -40,8 +40,19 @@ PG_USER="${POSTGRES_USER:-luthien}"
 PG_DB="${POSTGRES_DB:-luthien_control}"
 PG_PASS="${POSTGRES_PASSWORD:-luthien_dev_password}"
 
-su -s /bin/bash postgres -c "psql -tc \"SELECT 1 FROM pg_roles WHERE rolname='$PG_USER'\" | grep -q 1 || psql -c \"CREATE USER $PG_USER WITH PASSWORD '$PG_PASS';\""
-su -s /bin/bash postgres -c "psql -tc \"SELECT 1 FROM pg_database WHERE datname='$PG_DB'\" | grep -q 1 || psql -c \"CREATE DATABASE $PG_DB OWNER $PG_USER;\""
+PG_USER="$PG_USER" PG_PASS="$PG_PASS" PG_DB="$PG_DB" runuser -u postgres -- psql -X -q -v ON_ERROR_STOP=1 <<'SQL'
+\getenv user PG_USER
+\getenv password PG_PASS
+\getenv database PG_DB
+SELECT NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'user') AS create_user \gset
+\if :create_user
+CREATE USER :"user" WITH PASSWORD :'password';
+\endif
+SELECT NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = :'database') AS create_database \gset
+\if :create_database
+CREATE DATABASE :"database" OWNER :"user";
+\endif
+SQL
 
 echo "==> PostgreSQL is ready."
 
@@ -77,7 +88,13 @@ echo "==> Migrations complete."
 
 # ── Gateway ───────────────────────────────────────────────────────
 # Wire up localhost connection strings (override any external ones)
-export DATABASE_URL="postgresql://${PG_USER}:${PG_PASS}@127.0.0.1:5432/${PG_DB}"
+DATABASE_URL="$(PG_USER="$PG_USER" PG_PASS="$PG_PASS" PG_DB="$PG_DB" python3 -I -c '
+import os
+from urllib.parse import quote
+user, password, database = (quote(os.environ[name], safe="") for name in ("PG_USER", "PG_PASS", "PG_DB"))
+print(f"postgresql://{user}:{password}@127.0.0.1:5432/{database}")
+')"
+export DATABASE_URL
 export REDIS_URL="redis://127.0.0.1:6379"
 
 # PaaS PORT bridging (same as start-gateway.sh)
