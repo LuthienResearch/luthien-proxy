@@ -20,6 +20,7 @@ Key invariants:
   4. Each content block has start → delta(s) → stop lifecycle
   5. Block indices are non-negative and start events use monotonically increasing indices
   6. No content_block_delta/stop without a preceding start for that index
+  7. Only one content block is open at a time: a block stops before the next one starts
 
 Not yet covered:
   - Thinking/redacted_thinking blocks must precede text blocks (see gotchas.md).
@@ -159,6 +160,7 @@ def validate_anthropic_event_ordering(
     started_blocks: set[int] = set()
     stopped_blocks: set[int] = set()
     highest_start_index = -1
+    open_block: int | None = None
 
     for i, (event, t) in enumerate(zip(events, event_types)):
         if t not in _CONTENT_BLOCK_EVENTS:
@@ -198,6 +200,16 @@ def validate_anthropic_event_ordering(
                         event_type=t,
                     )
                 )
+            if open_block is not None:
+                result.violations.append(
+                    StreamViolation(
+                        rule="single_open_block",
+                        message=f"Block {idx} started while block {open_block} is still open",
+                        event_index=i,
+                        event_type=t,
+                    )
+                )
+            open_block = idx
             if idx >= 0:
                 highest_start_index = idx
             started_blocks.add(idx)
@@ -244,6 +256,8 @@ def validate_anthropic_event_ordering(
                     )
                 )
             stopped_blocks.add(idx)
+            if idx == open_block:
+                open_block = None
 
     # All started blocks should be stopped (before message_delta)
     unclosed = started_blocks - stopped_blocks

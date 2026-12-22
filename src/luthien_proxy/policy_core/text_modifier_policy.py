@@ -7,9 +7,11 @@ Subclasses override one or two methods:
 The base class handles all format-specific plumbing for both streaming
 and non-streaming Anthropic responses via lifecycle hooks.
 
-When extra_text is used and the response contains tool_use blocks, the text
-is appended to the last text block before any tool_use — preserving the
-Anthropic API invariant that text blocks must precede tool_use blocks.
+When extra_text is used while streaming and a non-text block (tool_use,
+server_tool_use, thinking, ...) follows a text block, the text is appended to
+that text block before the non-text block starts — preserving the Anthropic
+API invariant that text blocks must precede tool_use blocks. A held text block
+is always closed before the next block starts, so blocks never overlap.
 
 If the response contains no text blocks at all (e.g. tool_use only), the
 extra_text suffix is dropped and an error is logged.
@@ -29,7 +31,6 @@ from anthropic.types import (
     RawMessageDeltaEvent,
     TextBlock,
     TextDelta,
-    ToolUseBlock,
 )
 
 from luthien_proxy.policy_core import (
@@ -116,27 +117,7 @@ class TextModifierPolicy(BasePolicy):
         state = context.get_request_state(self, _StreamState, _StreamState)
 
         if isinstance(event, RawContentBlockStartEvent):
-            # Tool_use block starting — flush suffix into the held text block
-            if (
-                isinstance(event.content_block, ToolUseBlock)
-                and not state.extra_text_emitted
-                and state.held_stop is not None
-            ):
-                suffix = self.extra_text()
-                if suffix is not None:
-                    state.extra_text_emitted = True
-                    suffix_delta = RawContentBlockDeltaEvent(
-                        type="content_block_delta",
-                        index=state.last_text_index,
-                        delta=TextDelta(type="text_delta", text=suffix),
-                    )
-                    held = state.held_stop
-                    state.held_stop = None
-                    return [suffix_delta, held, event]
-
-            if isinstance(event.content_block, TextBlock):
-                state.last_text_index = event.index
-            return [event]
+            return self._on_block_start(state, event)
 
         # Only hold back text block stops when extra_text might need injection
         if (
@@ -161,6 +142,28 @@ class TextModifierPolicy(BasePolicy):
             new_delta = event.delta.model_copy(update={"text": self.modify_text(event.delta.text)})
             return [event.model_copy(update={"delta": new_delta})]
         return [event]
+
+    def _on_block_start(self, state: _StreamState, event: RawContentBlockStartEvent) -> list[MessageStreamEvent]:
+        """Close the held text block before the next block starts; a non-text block gets the suffix first."""
+        result: list[MessageStreamEvent] = []
+        starts_text = isinstance(event.content_block, TextBlock)
+        if state.held_stop is not None:
+            suffix = self.extra_text()
+            if not starts_text and suffix is not None and not state.extra_text_emitted:
+                state.extra_text_emitted = True
+                result.append(
+                    RawContentBlockDeltaEvent(
+                        type="content_block_delta",
+                        index=state.last_text_index,
+                        delta=TextDelta(type="text_delta", text=suffix),
+                    )
+                )
+            result.append(state.held_stop)
+            state.held_stop = None
+        if starts_text:
+            state.last_text_index = event.index
+        result.append(event)
+        return result
 
     def _flush_before_message_delta(
         self, state: _StreamState, message_delta_event: MessageStreamEvent

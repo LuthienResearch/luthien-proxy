@@ -229,6 +229,48 @@ class TestBlockIndexOrdering:
         assert any(v.rule == "block_start_monotonic" for v in result.violations)
 
 
+# -- Rule: one content block open at a time ------------------------------------
+
+
+class TestSingleOpenBlock:
+    def test_block_starting_before_the_previous_one_stops(self):
+        events = [
+            _msg_start(),
+            _block_start(0),
+            _block_delta(0),
+            _block_start(1),
+            _block_delta(1),
+            _block_stop(0),
+            _block_stop(1),
+            _msg_delta(),
+            _msg_stop(),
+        ]
+        result = validate_anthropic_event_ordering(events)
+        overlaps = [v for v in result.violations if v.rule == "single_open_block"]
+        assert len(overlaps) == 1
+        assert overlaps[0].event_index == 3
+        assert "Block 1 started while block 0 is still open" in overlaps[0].message
+
+    def test_sequential_blocks_are_valid(self):
+        events = [_msg_start(), *_text_block(0), *_text_block(1), *_text_block(2), _msg_delta(), _msg_stop()]
+        validate_anthropic_event_ordering(events).assert_valid()
+
+    def test_overlap_is_reported_for_each_extra_open_block(self):
+        events = [
+            _msg_start(),
+            _block_start(0),
+            _block_start(1),
+            _block_start(2),
+            _block_stop(0),
+            _block_stop(1),
+            _block_stop(2),
+            _msg_delta(),
+            _msg_stop(),
+        ]
+        result = validate_anthropic_event_ordering(events)
+        assert [v.event_index for v in result.violations if v.rule == "single_open_block"] == [2, 3]
+
+
 # -- Edge cases ----------------------------------------------------------------
 
 
