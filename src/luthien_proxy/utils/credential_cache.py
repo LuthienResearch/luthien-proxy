@@ -42,31 +42,50 @@ class CredentialCacheProtocol(Protocol):
         ...
 
 
+DEFAULT_MAX_ENTRIES = 10_000
+
+
 class InProcessCredentialCache:
     """In-process TTL cache for single-process local mode.
 
-    Stores entries as (value, expiry_timestamp). Expired entries are
-    cleaned up lazily on read and during scan.
+    Stores entries as (value, expiry_timestamp) in least-recently-used order.
+    Expired entries are cleaned up lazily on read and during scan. Every
+    unknown credential a caller presents adds an entry, so the size is capped:
+    when full, expired entries go first, then the least recently used.
     """
 
-    def __init__(self) -> None:
-        """Initialize empty cache."""
+    def __init__(self, max_entries: int = DEFAULT_MAX_ENTRIES) -> None:
+        """Initialize empty cache holding at most ``max_entries`` keys."""
         self._data: dict[str, tuple[str, float]] = {}
+        self._max_entries = max_entries
 
     async def get(self, key: str) -> str | None:
         """Get a cached value by key, returning None if expired or missing."""
-        entry = self._data.get(key)
+        entry = self._data.pop(key, None)
         if entry is None:
             return None
         value, expires_at = entry
         if time.monotonic() >= expires_at:
-            del self._data[key]
             return None
+        self._data[key] = entry
         return value
 
     async def setex(self, key: str, ttl: int, value: str) -> None:
         """Set a key with TTL in seconds."""
+        self._data.pop(key, None)
+        if len(self._data) >= self._max_entries:
+            self._make_room()
         self._data[key] = (value, time.monotonic() + ttl)
+
+    def _make_room(self) -> None:
+        self._drop_expired()
+        while len(self._data) >= self._max_entries:
+            del self._data[next(iter(self._data))]
+
+    def _drop_expired(self) -> None:
+        now = time.monotonic()
+        for key in [key for key, (_, expires_at) in self._data.items() if now >= expires_at]:
+            del self._data[key]
 
     async def delete(self, key: str) -> bool:
         """Delete a key, returning True if it existed."""
@@ -85,17 +104,14 @@ class InProcessCredentialCache:
         return remaining
 
     async def scan_iter(self, *, match: str) -> AsyncIterator[str]:
-        """Yield keys matching a glob pattern, skipping expired entries."""
-        now = time.monotonic()
-        expired: list[str] = []
-        for key, (_, expires_at) in self._data.items():
-            if now >= expires_at:
-                expired.append(key)
-                continue
-            if fnmatch.fnmatch(key, match):
-                yield key
-        for key in expired:
-            del self._data[key]
+        """Yield keys matching a glob pattern, skipping expired entries.
+
+        The matching keys are collected before the first one is yielded, so the
+        caller may read, write or delete entries while it iterates.
+        """
+        self._drop_expired()
+        for key in [key for key in self._data if fnmatch.fnmatch(key, match)]:
+            yield key
 
     async def unlink(self, *keys: str) -> int:
         """Delete multiple keys, returning the count of keys removed."""

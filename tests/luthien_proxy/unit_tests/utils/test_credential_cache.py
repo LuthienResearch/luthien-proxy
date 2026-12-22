@@ -73,6 +73,23 @@ class TestInProcessCredentialCache:
         assert keys == ["prefix:b"]
 
     @pytest.mark.asyncio
+    async def test_scan_iter_allows_reads_writes_and_deletes_while_iterating(self):
+        """Listing cached credentials reads each key, which moves it in the LRU order."""
+        cache = InProcessCredentialCache()
+        await cache.setex("prefix:a", 60, "va")
+        await cache.setex("prefix:b", 60, "vb")
+        await cache.setex("prefix:c", 60, "vc")
+
+        seen = []
+        async for key in cache.scan_iter(match="prefix:*"):
+            seen.append((key, await cache.get(key)))
+            await cache.setex("prefix:new", 60, "vn")
+            await cache.delete("prefix:c")
+
+        assert seen == [("prefix:a", "va"), ("prefix:b", "vb"), ("prefix:c", None)]
+        assert await cache.get("prefix:new") == "vn"
+
+    @pytest.mark.asyncio
     async def test_unlink_bulk_deletes(self):
         cache = InProcessCredentialCache()
         await cache.setex("a", 60, "va")
@@ -83,3 +100,53 @@ class TestInProcessCredentialCache:
         assert count == 2
         assert await cache.get("a") is None
         assert await cache.get("c") == "vc"
+
+
+class TestInProcessCredentialCacheSizeLimit:
+    """Every unknown credential adds an entry, so the cache must not grow without limit."""
+
+    @pytest.mark.asyncio
+    async def test_never_holds_more_than_max_entries(self):
+        cache = InProcessCredentialCache(max_entries=3)
+        for index in range(10):
+            await cache.setex(f"key{index}", 60, "v")
+
+        assert len([key async for key in cache.scan_iter(match="*")]) == 3
+
+    @pytest.mark.asyncio
+    async def test_drops_expired_entries_before_live_ones(self):
+        cache = InProcessCredentialCache(max_entries=3)
+        await cache.setex("live", 60, "v")
+        await cache.setex("expired-1", 0, "v")
+        await cache.setex("expired-2", 0, "v")
+        await asyncio.sleep(0.01)
+
+        await cache.setex("new", 60, "v")
+
+        assert await cache.get("live") == "v"
+        assert await cache.get("new") == "v"
+
+    @pytest.mark.asyncio
+    async def test_drops_least_recently_used_when_full(self):
+        cache = InProcessCredentialCache(max_entries=2)
+        await cache.setex("old", 60, "v")
+        await cache.setex("recent", 60, "v")
+        await cache.get("old")
+
+        await cache.setex("new", 60, "v")
+
+        assert await cache.get("old") == "v"
+        assert await cache.get("recent") is None
+        assert await cache.get("new") == "v"
+
+    @pytest.mark.asyncio
+    async def test_rewriting_a_key_does_not_evict_another(self):
+        """A cache hit rewrites its entry (last_used_at), which must not push out other credentials."""
+        cache = InProcessCredentialCache(max_entries=2)
+        await cache.setex("a", 60, "v")
+        await cache.setex("b", 60, "v1")
+
+        await cache.setex("b", 60, "v2")
+
+        assert await cache.get("a") == "v"
+        assert await cache.get("b") == "v2"

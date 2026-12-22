@@ -6,6 +6,7 @@ Anthropic credentials via the free count_tokens endpoint, caching results.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -110,6 +111,7 @@ class CredentialManager:
             invalid_cache_ttl_seconds=300,
         )
         self._http_client: httpx.AsyncClient | None = None
+        self._validations_in_flight: dict[tuple[str, bool], asyncio.Future[bool]] = {}
         self._store = CredentialStore(db_pool, encryption_key) if db_pool else None
         # In-memory TTL cache for server credentials (avoids DB hit per resolve)
         self._server_key_cache: dict[str, tuple[float, Credential]] = {}
@@ -209,7 +211,8 @@ class CredentialManager:
         """Check if an Anthropic API key/token is valid.
 
         Checks cache first. On miss, calls the free count_tokens
-        endpoint and caches the result.
+        endpoint and caches the result. Concurrent checks of the same
+        uncached credential share one count_tokens call.
 
         Args:
             credential: The API key or OAuth token value.
@@ -225,6 +228,15 @@ class CredentialManager:
             await self._touch_last_used(key_hash)
             return cached.valid
 
+        in_flight_key = (key_hash, is_bearer)
+        validation = self._validations_in_flight.get(in_flight_key)
+        if validation is None:
+            validation = asyncio.ensure_future(self._validate_uncached(credential, key_hash, is_bearer=is_bearer))
+            self._validations_in_flight[in_flight_key] = validation
+            validation.add_done_callback(lambda _: self._validations_in_flight.pop(in_flight_key, None))
+        return await asyncio.shield(validation)
+
+    async def _validate_uncached(self, credential: str, key_hash: str, *, is_bearer: bool) -> bool:
         # Cache miss - validate against Anthropic API
         is_valid = await self._call_count_tokens(credential, is_bearer=is_bearer)
         if is_valid is None:
