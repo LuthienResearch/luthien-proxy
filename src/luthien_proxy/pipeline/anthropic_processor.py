@@ -499,7 +499,6 @@ def _is_anthropic_response_emission(emitted: AnthropicPolicyEmission) -> TypeGua
         isinstance(emitted, dict)
         and emitted.get("type") == "message"
         and isinstance(emitted.get("id"), str)
-        and emitted["id"].startswith("msg_")
         and "role" in emitted
         and "content" in emitted
     )
