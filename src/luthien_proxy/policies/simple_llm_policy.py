@@ -605,8 +605,10 @@ class SimpleLLMPolicy(BasePolicy, AnthropicHookPolicy):
         return []
 
     async def on_anthropic_streaming_policy_complete(self, context: "PolicyContext") -> None:
-        """Clean up per-request Anthropic state."""
-        context.pop_request_state(self, _SimpleLLMAnthropicState)
+        """Clean up per-request Anthropic state and cancel judges nobody will collect."""
+        state = context.pop_request_state(self, _SimpleLLMAnthropicState)
+        if state is not None:
+            state.tool_judge.cancel_pending()
 
 
 __all__ = ["SimpleLLMPolicy", "SimpleLLMJudgeConfig"]

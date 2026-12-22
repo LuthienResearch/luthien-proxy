@@ -802,15 +802,35 @@ async def _run_policy_hooks(
     io.set_request(request)
 
     if request.get("stream", False):
-        async for event in io.stream(request):
-            for emitted in await policy.on_anthropic_stream_event(event, ctx):
+        try:
+            async for event in io.stream(request):
+                for emitted in await policy.on_anthropic_stream_event(event, ctx):
+                    yield emitted
+            for emitted in await policy.on_anthropic_stream_complete(ctx):
                 yield emitted
-        for emitted in await policy.on_anthropic_stream_complete(ctx):
-            yield emitted
+        finally:
+            await _run_streaming_cleanup_hook(policy, ctx)
         return
 
     response = await io.complete(request)
     yield await policy.on_anthropic_response(response, ctx)
+
+
+async def _run_streaming_cleanup_hook(policy: AnthropicExecutionInterface, ctx: PolicyContext) -> None:
+    """Call the policy's optional `on_anthropic_streaming_policy_complete` hook.
+
+    Runs however the stream ends (completion, client disconnect, cancellation,
+    upstream or policy error) so policies can drop request state and stop
+    background judge calls. A failing hook is logged and never replaces the
+    stream's own outcome.
+    """
+    cleanup_hook = getattr(policy, "on_anthropic_streaming_policy_complete", None)
+    if cleanup_hook is None:
+        return
+    try:
+        await cleanup_hook(ctx)
+    except Exception:
+        logger.exception("[%s] Streaming policy cleanup hook failed", ctx.transaction_id)
 
 
 def _passthrough_fallback_allowed(policy: AnthropicExecutionInterface) -> bool:

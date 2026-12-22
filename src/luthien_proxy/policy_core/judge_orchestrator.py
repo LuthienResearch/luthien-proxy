@@ -127,5 +127,16 @@ class JudgeOrchestrator(Generic[TagT, ResultT]):
 
         return [r for r in results if r is not None]
 
+    def cancel_pending(self) -> None:
+        """Cancel every submitted task that hasn't finished.
+
+        For a response that ends before `collect()` (client disconnect,
+        upstream error): nobody will read these results. Synchronous on
+        purpose, so a cancellation arriving during cleanup can't stop it
+        halfway.
+        """
+        for _, task in self._items:
+            task.cancel()
+
 
 __all__ = ["JudgeOrchestrator", "Bailed"]
