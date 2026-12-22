@@ -80,6 +80,11 @@ CONFIG_FIELDS: tuple[ConfigFieldMeta, ...] = (
         "Trust the X-Luthien-User-Id request header for user attribution. Disabled by default — only enable when clients are trusted (e.g., behind an authenticated reverse proxy).",
         category="server", db_settable=True, restart_required=False,
     ),
+    ConfigFieldMeta(
+        "graceful_shutdown_timeout_seconds", "GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS", int, 1,
+        "On gateway shutdown, wait up to this many seconds for open responses (streaming model replies, activity streams) to finish before cutting them off. Keep it below your supervisor's stop timeout so the gateway's own shutdown work still runs. Set to 0 to cut them off immediately.",
+        category="server",
+    ),
 
     # ── auth ──────────────────────────────────────────────────────────────
     ConfigFieldMeta(

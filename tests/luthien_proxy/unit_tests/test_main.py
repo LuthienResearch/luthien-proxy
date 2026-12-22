@@ -10,7 +10,7 @@ import sys
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -26,6 +26,7 @@ from luthien_proxy.main import (
     connect_db,
     connect_redis,
     create_app,
+    create_server_config,
     load_config_from_env,
     propagate_cli_overrides_to_env,
     upstream_url_is_this_gateway,
@@ -1098,6 +1099,64 @@ class TestGatewayProcessExit:
 
         assert "Failed to initialize PolicyManager" in result.stderr + result.stdout
         assert result.returncode == 3
+
+
+class TestCreateServerConfig:
+    """The gateway must finish shutting down even while a response stays open."""
+
+    def test_graceful_shutdown_wait_defaults_to_one_second(self, monkeypatch):
+        from luthien_proxy.settings import Settings
+
+        monkeypatch.delenv("GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS", raising=False)
+
+        server_config = create_server_config(FastAPI(), 8000, "info", Settings(_env_file=None))
+
+        assert server_config.timeout_graceful_shutdown == 1
+
+    def test_graceful_shutdown_wait_comes_from_env(self, monkeypatch):
+        from luthien_proxy.settings import Settings
+
+        monkeypatch.setenv("GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS", "7")
+
+        server_config = create_server_config(FastAPI(), 8000, "info", Settings(_env_file=None))
+
+        assert server_config.timeout_graceful_shutdown == 7
+
+    def test_negative_graceful_shutdown_wait_is_rejected(self):
+        from luthien_proxy.settings import Settings
+
+        settings = Settings(_env_file=None, graceful_shutdown_timeout_seconds=-1)
+
+        with pytest.raises(ValueError, match="graceful_shutdown_timeout_seconds"):
+            create_server_config(FastAPI(), 8000, "info", settings)
+
+    @pytest.mark.parametrize("raw_value", ["nan", "inf", "-inf", "1.5", ""])
+    def test_non_integer_graceful_shutdown_wait_is_rejected(self, monkeypatch, raw_value):
+        from pydantic import ValidationError
+
+        from luthien_proxy.settings import Settings
+
+        monkeypatch.setenv("GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS", raw_value)
+
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None)
+
+    async def test_shutdown_cuts_off_a_response_that_never_finishes_and_still_runs_lifespan_shutdown(self):
+        from luthien_proxy.settings import Settings
+
+        settings = Settings(_env_file=None, graceful_shutdown_timeout_seconds=0)
+        server = uvicorn.Server(create_server_config(FastAPI(), 8000, "info", settings))
+        server.servers = []
+        server.lifespan = AsyncMock()
+        stalled_response = asyncio.create_task(asyncio.Event().wait())
+        server.server_state.connections.add(Mock())
+        server.server_state.tasks.add(stalled_response)
+
+        await asyncio.wait_for(server.shutdown(), timeout=2)
+
+        with pytest.raises(asyncio.CancelledError):
+            await stalled_response
+        server.lifespan.shutdown.assert_awaited_once()
 
 
 class TestPropagateCliOverridesToEnv:
