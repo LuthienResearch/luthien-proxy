@@ -17,6 +17,9 @@ import asyncio
 import json
 import os
 import shutil
+import stat
+import sys
+import tempfile
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
@@ -199,18 +202,60 @@ class TestSubprocessInvocation:
         assert "--model" not in args
 
     @pytest.mark.asyncio
-    async def test_system_prompt_forwarded(self):
-        """`system=` becomes `--system-prompt <str>`."""
+    async def test_system_prompt_forwarded_as_file(self):
+        """`system=` is written to a scratch file passed as `--system-prompt-file`."""
+        seen_system_prompt: list[str] = []
+
+        async def _read_system_prompt_file(args, **kwargs):
+            with open(args[args.index("--system-prompt-file") + 1], encoding="utf-8") as system_prompt_file:
+                seen_system_prompt.append(system_prompt_file.read())
+            return _mock_run_result()
+
         with patch(
             "luthien_proxy.inference.claude_code._run_subprocess",
-            new=AsyncMock(return_value=_mock_run_result()),
+            new=AsyncMock(side_effect=_read_system_prompt_file),
         ) as mock_run:
             await _provider().complete(
                 messages=[{"role": "user", "content": "hi"}],
                 system="Terse.",
             )
         args = mock_run.call_args.args[0]
-        assert args[args.index("--system-prompt") + 1] == "Terse."
+        assert seen_system_prompt == ["Terse."]
+        assert "Terse." not in args
+        assert "--system-prompt" not in args
+        assert not os.path.exists(args[args.index("--system-prompt-file") + 1])
+
+    @pytest.mark.asyncio
+    async def test_no_system_prompt_file_without_system(self):
+        """Without a system prompt, no `--system-prompt-file` flag is emitted."""
+        with patch(
+            "luthien_proxy.inference.claude_code._run_subprocess",
+            new=AsyncMock(return_value=_mock_run_result()),
+        ) as mock_run:
+            await _provider().complete(messages=[{"role": "user", "content": "hi"}])
+        assert "--system-prompt-file" not in mock_run.call_args.args[0]
+
+    @pytest.mark.asyncio
+    async def test_prompt_sent_on_stdin_not_argv(self):
+        """The rendered prompt goes to stdin as UTF-8; argv carries only flags."""
+        with patch(
+            "luthien_proxy.inference.claude_code._run_subprocess",
+            new=AsyncMock(return_value=_mock_run_result()),
+        ) as mock_run:
+            await _provider().complete(messages=[{"role": "user", "content": "héllo"}])
+        args = mock_run.call_args.args[0]
+        assert mock_run.call_args.kwargs["stdin_bytes"] == "User: héllo".encode()
+        assert all("héllo" not in arg for arg in args)
+
+    @pytest.mark.asyncio
+    async def test_unencodable_prompt_characters_replaced(self):
+        """A lone surrogate is replaced instead of failing the judge call."""
+        with patch(
+            "luthien_proxy.inference.claude_code._run_subprocess",
+            new=AsyncMock(return_value=_mock_run_result()),
+        ) as mock_run:
+            await _provider().complete(messages=[{"role": "user", "content": "a\ud800b"}])
+        assert mock_run.call_args.kwargs["stdin_bytes"] == b"User: a?b"
 
 
 class TestOutputParsing:
@@ -461,8 +506,7 @@ class TestSchemaValidation:
     async def test_oserror_on_spawn_wrapped_as_provider_error(self):
         """A failing `create_subprocess_exec` bubbles up as `InferenceProviderError`.
 
-        Covers the case where a schema sneaks through validation but
-        argv still overflows (e.g. combined with a very long prompt).
+        Covers spawn failures such as a missing binary or an argv overflow.
         """
         with patch(
             "luthien_proxy.inference.claude_code.asyncio.create_subprocess_exec",
@@ -501,7 +545,7 @@ class _FakeProcess:
         self.unblock_wait_event = asyncio.Event()
         self.returncode: int | None = None
 
-    async def communicate(self) -> tuple[bytes, bytes]:
+    async def communicate(self, input: bytes | None = None) -> tuple[bytes, bytes]:
         self.started_event.set()
         await self.unblock_wait_event.wait()
         return b"", b""
@@ -903,19 +947,18 @@ class TestArgvRedactor:
         assert summary.get("json-schema_present") is True
         assert all(schema_str not in str(v) for v in summary.values())
 
-    def test_system_prompt_value_never_included(self):
-        """`--system-prompt` is presence-only."""
+    def test_system_prompt_file_value_never_included(self):
+        """`--system-prompt-file` is presence-only."""
         args = [
             "/usr/bin/claude",
             "-p",
             "--bare",
-            "--system-prompt",
-            "secret-system-content",
-            "user-prompt",
+            "--system-prompt-file",
+            "/tmp/luthien-claude-x/system-prompt.txt",
         ]
         summary = _redact_argv_for_log(args)
-        assert summary.get("system-prompt_present") is True
-        assert all("secret-system-content" not in str(v) for v in summary.values())
+        assert summary.get("system-prompt-file_present") is True
+        assert all("system-prompt.txt" not in str(v) for v in summary.values())
 
     def test_model_name_is_logged(self):
         """`--model` value is safe to log (it's a public model name)."""
@@ -935,6 +978,67 @@ class TestArgvRedactor:
         ]
         summary = _redact_argv_for_log(args)
         assert all("hidden" not in str(v) for v in summary.values())
+
+
+FAKE_CLAUDE_SCRIPT = """\
+import json
+import sys
+
+args = sys.argv[1:]
+system_prompt = None
+if "--system-prompt-file" in args:
+    with open(args[args.index("--system-prompt-file") + 1], encoding="utf-8") as system_prompt_file:
+        system_prompt = system_prompt_file.read()
+prompt = sys.stdin.buffer.read().decode("utf-8")
+reply = {"prompt": prompt, "system": system_prompt, "argv_bytes": sum(len(arg.encode()) for arg in args)}
+print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": json.dumps(reply)}))
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="fake CLI relies on a POSIX shebang")
+class TestRealSubprocessPromptDelivery:
+    """A real child process receives prompts larger than one argv string may hold."""
+
+    @pytest.fixture
+    def fake_claude(self, tmp_path) -> str:
+        script = tmp_path / "claude"
+        script.write_text(f"#!{sys.executable}\n{FAKE_CLAUDE_SCRIPT}", encoding="utf-8")
+        script.chmod(script.stat().st_mode | stat.S_IXUSR)
+        return str(script)
+
+    @pytest.mark.asyncio
+    async def test_prompt_and_system_prompt_over_argv_limit_reach_the_child(self, fake_claude):
+        """A 1 MiB prompt and a 256 KiB system prompt arrive intact; argv stays small."""
+        large_content = "tool args ü 🚀 " + "A" * (1024 * 1024)
+        large_system = "judge rules " + "B" * (256 * 1024)
+        provider = _provider(claude_binary=fake_claude, timeout_seconds=30)
+
+        result = await provider.complete(
+            messages=[{"role": "user", "content": large_content}],
+            system=large_system,
+        )
+
+        reply = json.loads(result.text)
+        assert reply["prompt"] == f"User: {large_content}"
+        assert reply["system"] == large_system
+        assert reply["argv_bytes"] < 4096
+
+    @pytest.mark.asyncio
+    async def test_scratch_dir_removed_after_call(self, fake_claude):
+        """The system prompt file does not outlive the call."""
+        provider = _provider(claude_binary=fake_claude, timeout_seconds=30)
+        scratch_dirs: list[str] = []
+        real_mkdtemp = tempfile.mkdtemp
+
+        def _tracking_mkdtemp(*args, **kwargs):
+            scratch_dirs.append(real_mkdtemp(*args, **kwargs))
+            return scratch_dirs[-1]
+
+        with patch("luthien_proxy.inference.claude_code.tempfile.mkdtemp", new=_tracking_mkdtemp):
+            await provider.complete(messages=[{"role": "user", "content": "hi"}], system="rules")
+
+        assert len(scratch_dirs) == 1
+        assert not os.path.exists(scratch_dirs[0])
 
 
 # ---------------------------------------------------------------------------
