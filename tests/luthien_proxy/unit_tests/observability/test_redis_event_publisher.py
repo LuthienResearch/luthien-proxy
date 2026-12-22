@@ -14,11 +14,12 @@ from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+import redis.asyncio as redis_asyncio
 
 from luthien_proxy.observability.event_publisher import build_activity_event
 from luthien_proxy.observability.redis_event_publisher import (
-    ACTIVITY_CHANNEL,
     RedisEventPublisher,
+    activity_channel,
     stream_activity_events,
 )
 
@@ -202,10 +203,17 @@ class TestBuildActivityEvent:
 # Mock classes for testing stream_activity_events
 
 
+def _redis_client_mock() -> Mock:
+    mock_redis = Mock()
+    mock_redis.connection_pool.connection_kwargs = {}
+    return mock_redis
+
+
 class FakeRedis:
     """Mock Redis client for testing stream_activity_events."""
 
     def __init__(self) -> None:
+        self.connection_pool = Mock(connection_kwargs={})
         self.subscribed_channels: list[str] = []
         self.messages: list[dict[str, Any]] = []
         self.message_index = 0
@@ -247,7 +255,7 @@ class TestStreamActivityEvents:
 
     @pytest.mark.asyncio
     async def test_subscribes_to_correct_channel(self) -> None:
-        """Test that stream subscribes to the ACTIVITY_CHANNEL."""
+        """Test that stream subscribes to the activity channel of the client's database."""
         redis = FakeRedis()
         redis.messages = [{"type": "message", "data": b'{"test": "event"}'}]
 
@@ -257,7 +265,7 @@ class TestStreamActivityEvents:
             if len(chunks) >= 1:
                 break
 
-        assert ACTIVITY_CHANNEL in redis.subscribed_channels
+        assert "luthien:activity:0" in redis.subscribed_channels
 
     @pytest.mark.asyncio
     async def test_yields_sse_formatted_messages(self) -> None:
@@ -511,7 +519,7 @@ class TestRedisEventPublisher:
     @pytest.mark.asyncio
     async def test_publish_event_minimal(self) -> None:
         """Test publishing an event with minimal fields."""
-        mock_redis = Mock()
+        mock_redis = _redis_client_mock()
         mock_redis.publish = AsyncMock()
 
         publisher = RedisEventPublisher(mock_redis)
@@ -520,7 +528,7 @@ class TestRedisEventPublisher:
         # Verify Redis publish was called
         mock_redis.publish.assert_called_once()
         call_args = mock_redis.publish.call_args
-        assert call_args[0][0] == ACTIVITY_CHANNEL
+        assert call_args[0][0] == "luthien:activity:0"
 
         # Verify the published message structure
         published_data = json.loads(call_args[0][1])
@@ -532,7 +540,7 @@ class TestRedisEventPublisher:
     @pytest.mark.asyncio
     async def test_publish_event_with_data(self) -> None:
         """Test publishing an event with data field."""
-        mock_redis = Mock()
+        mock_redis = _redis_client_mock()
         mock_redis.publish = AsyncMock()
 
         publisher = RedisEventPublisher(mock_redis)
@@ -552,7 +560,7 @@ class TestRedisEventPublisher:
     @pytest.mark.asyncio
     async def test_publish_event_handles_redis_failure(self) -> None:
         """Test that publish_event doesn't raise on Redis failures."""
-        mock_redis = Mock()
+        mock_redis = _redis_client_mock()
         mock_redis.publish = AsyncMock(side_effect=Exception("Redis connection failed"))
 
         publisher = RedisEventPublisher(mock_redis)
@@ -566,7 +574,7 @@ class TestRedisEventPublisher:
     @pytest.mark.asyncio
     async def test_publish_event_uses_correct_channel(self) -> None:
         """Test that events are published to the correct Redis channel."""
-        mock_redis = Mock()
+        mock_redis = _redis_client_mock()
         mock_redis.publish = AsyncMock()
 
         publisher = RedisEventPublisher(mock_redis)
@@ -574,13 +582,12 @@ class TestRedisEventPublisher:
 
         # Verify channel is correct
         call_args = mock_redis.publish.call_args
-        assert call_args[0][0] == ACTIVITY_CHANNEL
-        assert call_args[0][0] == "luthien:activity"
+        assert call_args[0][0] == "luthien:activity:0"
 
     @pytest.mark.asyncio
     async def test_publish_event_json_serializable(self) -> None:
         """Test that published events are valid JSON."""
-        mock_redis = Mock()
+        mock_redis = _redis_client_mock()
         mock_redis.publish = AsyncMock()
 
         publisher = RedisEventPublisher(mock_redis)
@@ -604,16 +611,16 @@ class TestRedisEventPublisher:
     @pytest.mark.asyncio
     async def test_publisher_initialization(self) -> None:
         """Test that publisher stores the Redis client and channel."""
-        mock_redis = Mock()
+        mock_redis = _redis_client_mock()
         publisher = RedisEventPublisher(mock_redis)
 
         assert publisher.redis is mock_redis
-        assert publisher.channel == ACTIVITY_CHANNEL
+        assert publisher.channel == "luthien:activity:0"
 
     @pytest.mark.asyncio
     async def test_multiple_publish_events(self) -> None:
         """Test publishing multiple events in sequence."""
-        mock_redis = Mock()
+        mock_redis = _redis_client_mock()
         mock_redis.publish = AsyncMock()
 
         publisher = RedisEventPublisher(mock_redis)
@@ -628,7 +635,7 @@ class TestRedisEventPublisher:
 
         # Verify each call was to the correct channel
         for call in mock_redis.publish.call_args_list:
-            assert call[0][0] == ACTIVITY_CHANNEL
+            assert call[0][0] == "luthien:activity:0"
 
     @pytest.mark.asyncio
     async def test_end_streams_ends_open_and_later_streams(self) -> None:
@@ -649,3 +656,25 @@ class TestRedisEventPublisher:
 
             assert await asyncio.wait_for(asyncio.gather(*open_streams), timeout=1.0) == [[], []]
             assert await asyncio.wait_for(consume(), timeout=0.5) == []
+
+
+class TestActivityChannel:
+    """Redis pub/sub ignores database numbers, so the channel name must carry it."""
+
+    @pytest.mark.parametrize(
+        ("url", "expected"),
+        [
+            ("redis://localhost:6379", "luthien:activity:0"),
+            ("redis://localhost:6379/0", "luthien:activity:0"),
+            ("redis://:secret@redis.internal:6380/3", "luthien:activity:3"),
+            ("rediss://redis.internal/12", "luthien:activity:12"),
+        ],
+    )
+    def test_channel_names_the_database(self, url, expected):
+        assert activity_channel(redis_asyncio.Redis.from_url(url)) == expected
+
+    def test_gateways_on_different_databases_use_different_channels(self):
+        first = RedisEventPublisher(redis_asyncio.Redis.from_url("redis://localhost:6379/0"))
+        second = RedisEventPublisher(redis_asyncio.Redis.from_url("redis://localhost:6379/1"))
+
+        assert first.channel != second.channel
