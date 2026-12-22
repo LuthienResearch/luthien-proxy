@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 
+import httpx
 import pytest
 
 from luthien_proxy.pipeline.upstream_headers import (
@@ -262,6 +263,23 @@ class TestExpandTemplate:
     def test_strips_nul_byte(self):
         assert _expand_template("value\x00injected", None, "/") == "valueinjected"
 
+    def test_percent_encodes_non_ascii_session_id(self):
+        assert _expand_template("${session_id}", "sess-日é", "/") == "sess-%E6%97%A5%C3%A9"
+
+    def test_percent_encodes_non_ascii_env_var_expansion(self, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setenv("TEAM_NAME", "équipe")
+        assert _expand_template("team=${env.TEAM_NAME}", None, "/") == "team=%C3%A9quipe"
+
+    def test_percent_encodes_non_ascii_literal(self):
+        assert _expand_template("Café ${session_id}", "s1", "/") == "Caf%C3%A9 s1"
+
+    def test_percent_encodes_lone_surrogate_without_raising(self):
+        assert _expand_template("${session_id}", "sess-\ud800", "/") == "sess-%ED%A0%80"
+
+    def test_leaves_ascii_unchanged(self):
+        ascii_value = "".join(chr(code) for code in range(1, 128) if chr(code) not in "\r\n")
+        assert _expand_template("${session_id}", ascii_value, "/") == ascii_value
+
 
 class TestExpandUpstreamHeaders:
     """Tests for the full expansion pipeline."""
@@ -310,6 +328,13 @@ class TestExpandUpstreamHeaders:
             json.dumps({"Helicone-Session-Id": "${session_id}"}),
         )
         assert expand_upstream_headers(None, "/v1/messages") is None
+
+    def test_non_ascii_session_id_builds_a_sendable_request(self, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setenv("UPSTREAM_HEADERS", json.dumps({"Helicone-Session-Id": "${session_id}"}))
+        headers = expand_upstream_headers("sess-日é\ud800", "/v1/messages")
+        assert headers is not None
+        request = httpx.Request("POST", "https://api.anthropic.com/v1/messages", headers=headers)
+        assert request.headers["Helicone-Session-Id"] == "sess-%E6%97%A5%C3%A9%ED%A0%80"
 
 
 class TestMergeForwardedHeaders:
