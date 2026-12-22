@@ -39,6 +39,7 @@ from luthien_proxy.policy_core.anthropic_message_builder import (
     BufferedTool,
     compose_tool_only_response,
 )
+from luthien_proxy.settings import get_settings
 
 if TYPE_CHECKING:
     from luthien_proxy.llm.types.anthropic import (
@@ -49,20 +50,39 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_OPTIONS = r"(?:\s+--?\w[\w-]*(?:=\S+|\s+[^\s-]\S*)?)*"
+_STOP_SUBCOMMAND = r"(?:down|stop|rm|kill|restart)\b"
+_SAME_COMMAND = r"[^;&|\n]*"
+_DOCKER_COMPOSE = rf"\bdocker{_OPTIONS}\s+compose{_OPTIONS}"
+
 DEFAULT_DANGEROUS_PATTERNS = [
     # Docker commands that stop/kill containers
-    r"docker\s+compose\s+(down|stop|rm|kill)",
-    r"docker-compose\s+(down|stop|rm|kill)",
-    r"docker\s+(stop|kill|rm)\s",
+    rf"{_DOCKER_COMPOSE}\s+{_STOP_SUBCOMMAND}",
+    rf"\bdocker-compose{_OPTIONS}\s+{_STOP_SUBCOMMAND}",
+    rf"\bdocker{_OPTIONS}\s+(?:container\s+)?{_STOP_SUBCOMMAND}",
+    r"(?:^|[;&|(]|\n)\s*(?:sudo\s+)?luthien\s+(?:down|restart)\b",
     # Process killing targeting proxy processes
     r"pkill\s+.*(uvicorn|python|luthien|gateway)",
     r"killall\s+.*(uvicorn|python|luthien)",
+    rf"\bkill\b{_SAME_COMMAND}(?:\$\(|`)\s*pgrep\b[^)`]*(uvicorn|python|luthien|gateway)",
     # Destructive file operations on proxy infrastructure
-    r"rm\s+(-[a-zA-Z]*f[a-zA-Z]*\s+)?(\.env|docker-compose|src/luthien)",
+    r"\brm(?:[ \t]+-[^\s;&|]*)*[ \t]+(?:\./)?(?:\.env\b|docker-compose|(?:[^\s;&|]*/)?src/luthien)",
     # Database destruction via docker exec
-    r"docker\s+compose\s+exec.*psql.*DROP\s",
-    r"docker\s+compose\s+exec.*psql.*TRUNCATE\s",
+    rf"{_DOCKER_COMPOSE}\s+exec\b.*psql.*DROP\s",
+    rf"{_DOCKER_COMPOSE}\s+exec\b.*psql.*TRUNCATE\s",
 ]
+
+
+def kill_by_port_patterns(port: int) -> list[str]:
+    """Patterns for commands that kill whatever listens on `port` (lsof, fuser, kill-port)."""
+    on_port = rf":{port}\b"
+    return [
+        rf"\bkill\b{_SAME_COMMAND}(?:\$\(|`)\s*lsof\b[^)`]*{on_port}",
+        rf"\blsof\b{_SAME_COMMAND}{on_port}{_SAME_COMMAND}\|\s*xargs\b{_SAME_COMMAND}\bkill\b",
+        rf"\bfuser\b(?={_SAME_COMMAND}\s-\w*k){_SAME_COMMAND}\b{port}(?:/tcp)?\b",
+        rf"\bkill-port\b{_SAME_COMMAND}\b{port}\b",
+    ]
+
 
 DEFAULT_TOOL_NAMES = ["Bash", "bash", "shell", "terminal", "execute", "run_command"]
 
@@ -71,7 +91,7 @@ class DogfoodSafetyConfig(BaseModel):
     """Configuration for DogfoodSafetyPolicy."""
 
     blocked_patterns: list[str] = Field(
-        default_factory=lambda: list(DEFAULT_DANGEROUS_PATTERNS),
+        default_factory=lambda: [*DEFAULT_DANGEROUS_PATTERNS, *kill_by_port_patterns(get_settings().gateway_port)],
         description="Regex patterns to block in bash tool call arguments",
     )
     tool_names: list[str] = Field(

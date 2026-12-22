@@ -22,9 +22,11 @@ from tests.luthien_proxy.unit_tests.policies.anthropic_event_builders import mes
 from luthien_proxy.policies.dogfood_safety_policy import (
     DogfoodSafetyConfig,
     DogfoodSafetyPolicy,
+    kill_by_port_patterns,
 )
 from luthien_proxy.policy_core.anthropic_message_builder import AnthropicMessageBuilder
 from luthien_proxy.policy_core.policy_context import PolicyContext
+from luthien_proxy.settings import clear_settings_cache
 
 
 def _make_policy(
@@ -94,6 +96,60 @@ class TestIsDangerous:
     def test_allows_safe_commands(self, command: str):
         policy = _make_policy()
         is_blocked, _ = policy._is_dangerous("Bash", {"command": command})
+        assert not is_blocked, f"Expected '{command}' to be allowed"
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "docker compose -f docker-compose.yaml down",
+            "docker compose -p luthien-proxy stop gateway",
+            "docker --context default compose down",
+            "docker compose --file=docker-compose.yaml stop",
+            "docker compose -f a.yaml -f b.yaml --profile x down",
+            "docker compose restart gateway",
+            "docker restart luthien-gateway-1",
+            "docker container stop luthien-gateway-1",
+            "docker container rm -f luthien-gateway-1",
+            "docker-compose -f docker-compose.yaml restart",
+            "sudo docker compose down",
+            "docker compose -f docker-compose.yaml exec db psql -c 'TRUNCATE events;'",
+            "rm -r -f .env",
+            "rm -f -- .env",
+            "rm ./.env",
+            "rm -rf ./src/luthien_proxy",
+            "rm --recursive --force src/luthien_proxy",
+            "rm -rf /Users/me/luthien-proxy/src/luthien_proxy",
+            "kill $(pgrep -f luthien_proxy.main)",
+            "kill -TERM `pgrep -f uvicorn`",
+            "luthien down",
+            "sudo luthien restart",
+            "echo bye; luthien down",
+        ],
+    )
+    def test_blocks_common_variants_of_stopping_the_proxy(self, command: str):
+        is_blocked, _ = _make_policy()._is_dangerous("Bash", {"command": command})
+        assert is_blocked, f"Expected '{command}' to be blocked"
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "docker compose ps",
+            "docker compose logs -f gateway",
+            "docker compose -f docker-compose.yaml build",
+            "docker image rm old:tag",
+            "docker compose exec db psql -c 'select 1'",
+            "rm -rf build/",
+            "rm notes.env.txt",
+            "rm -rf tests/luthien_proxy/tmp",
+            "kill -9 12345",
+            "kill $(pgrep -f webpack)",
+            "luthien status",
+            "echo 'run luthien down to stop'",
+            "cat > notes.md <<'EOF'\nUse rm and kill and lsof :8000 near src/luthien\nEOF",
+        ],
+    )
+    def test_allows_near_misses(self, command: str):
+        is_blocked, _ = _make_policy()._is_dangerous("Bash", {"command": command})
         assert not is_blocked, f"Expected '{command}' to be allowed"
 
     def test_ignores_non_bash_tools(self):
@@ -482,3 +538,52 @@ class TestBlockedMessageValidation:
     def test_valid_custom_template_is_used(self):
         policy = DogfoodSafetyPolicy(DogfoodSafetyConfig(blocked_message="Stopped {command!r} ({pattern})"))
         assert policy._format_blocked_message("docker compose down") == "Stopped 'docker compose down' (regex)"
+
+class TestKillByPort:
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "kill $(lsof -ti :9123)",
+            "kill -9 $(lsof -t -i:9123)",
+            "kill `lsof -ti tcp:9123`",
+            "lsof -ti:9123 | xargs kill -9",
+            "lsof -t -i :9123 | xargs -r kill",
+            "fuser -k 9123/tcp",
+            "fuser -k -n tcp 9123",
+            "npx kill-port 9123",
+        ],
+    )
+    def test_blocks_killing_the_gateway_port(self, command: str):
+        policy = _make_policy(patterns=kill_by_port_patterns(9123))
+        assert policy._is_dangerous("Bash", {"command": command})[0]
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "kill $(lsof -ti :3000)",
+            "kill $(lsof -ti :91230)",
+            "lsof -ti:3000 | xargs kill",
+            "lsof -i :9123",
+            "fuser -v 9123/tcp",
+            "fuser -k 3000/tcp",
+            "npx kill-port 3000",
+        ],
+    )
+    def test_allows_other_ports_and_read_only_lookups(self, command: str):
+        policy = _make_policy(patterns=kill_by_port_patterns(9123))
+        assert not policy._is_dangerous("Bash", {"command": command})[0]
+
+    def test_default_patterns_use_the_gateway_port_from_settings(self, monkeypatch):
+        monkeypatch.setenv("GATEWAY_PORT", "9123")
+        clear_settings_cache()
+        try:
+            policy = DogfoodSafetyPolicy()
+        finally:
+            monkeypatch.delenv("GATEWAY_PORT")
+            clear_settings_cache()
+        assert policy._is_dangerous("Bash", {"command": "kill $(lsof -ti :9123)"})[0]
+        assert not policy._is_dangerous("Bash", {"command": "kill $(lsof -ti :8000)"})[0]
+
+    def test_custom_patterns_replace_the_defaults(self):
+        policy = _make_policy(patterns=["rm.*important"])
+        assert not policy._is_dangerous("Bash", {"command": "kill $(lsof -ti :8000)"})[0]
